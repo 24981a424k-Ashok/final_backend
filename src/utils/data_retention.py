@@ -6,7 +6,7 @@ import logging
 # Add project root to sys.path
 sys.path.append(os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))))
 
-from src.database.models import SessionLocal, RawNews, VerifiedNews, SavedArticle, TopicTracking, ReadHistory, BreakingNews, TrackNotification
+from src.database.models import PublisherStory, ArticleShare, SessionLocal, RawNews, VerifiedNews, SavedArticle, TopicTracking, ReadHistory, BreakingNews, FlaggedArticle, TrackNotification
 
 logging.basicConfig(level=logging.INFO, format='%(asctime)s - %(name)s - %(levelname)s - %(message)s')
 logger = logging.getLogger("DataRetention")
@@ -22,33 +22,20 @@ def prune_old_data(days=10):
     try:
         logger.info(f"Starting data pruning (Threshold: articles older than {threshold})")
         
-        # 1. Get IDs of articles that should NOT be deleted
-        logger.info("Identifying protected articles...")
-        protected_ids = set()
-        
-        # Saved by users
-        saved_ids = db.query(SavedArticle.news_id).all()
-        protected_ids.update([sid[0] for sid in saved_ids if sid[0]])
-        
-        # Tracked by users
-        tracked_ids = db.query(TopicTracking.news_id).all()
-        protected_ids.update([tid[0] for tid in tracked_ids if tid[0]])
-        
-        # Notifications sent
-        notify_ids = db.query(TrackNotification.news_id).all()
-        protected_ids.update([nid[0] for nid in notify_ids if nid[0]])
-        
-        # Breaking news references
-        breaking_ids = db.query(BreakingNews.verified_news_id).all()
-        protected_ids.update([bid[0] for bid in breaking_ids if bid[0]])
-        
-        logger.info(f"Protected VerifiedNews count: {len(protected_ids)}")
-        
-        # 2. Delete old VerifiedNews
-        # Filter: older than threshold AND not in protected list
+        # Age out history first, then preserve all articles still referenced.
+        db.query(ReadHistory).filter(ReadHistory.read_at < datetime.utcnow() - timedelta(days=30)).delete(
+            synchronize_session=False
+        )
+        db.query(PublisherStory).filter(PublisherStory.expires_at <= datetime.utcnow()).delete(synchronize_session=False)
+        db.query(ArticleShare).filter(ArticleShare.expires_at <= datetime.utcnow()).delete(synchronize_session=False)
+        references = (
+            ArticleShare.news_id,
+            SavedArticle.news_id, TopicTracking.news_id, TrackNotification.news_id,
+            BreakingNews.verified_news_id, ReadHistory.news_id, FlaggedArticle.news_id,
+        )
         verified_query = db.query(VerifiedNews).filter(
             VerifiedNews.published_at < threshold,
-            ~VerifiedNews.id.in_(list(protected_ids)) if protected_ids else True
+            *(~VerifiedNews.id.in_(db.query(column).filter(column.is_not(None))) for column in references),
         )
         verified_to_delete = verified_query.count()
         if verified_to_delete > 0:
@@ -57,16 +44,8 @@ def prune_old_data(days=10):
         else:
             logger.info("No old VerifiedNews to delete.")
             
-        # 3. Delete old RawNews
-        # Filter: older than threshold AND NOT referenced by any VerifiedNews
-        logger.info("Identifying RawNews referenced by any VerifiedNews...")
-        referenced_raw_ids = db.query(VerifiedNews.raw_news_id).filter(VerifiedNews.raw_news_id != None).all()
-        protected_raw_ids = set([r[0] for r in referenced_raw_ids])
-        
-        raw_query = db.query(RawNews).filter(
-            RawNews.published_at < threshold,
-            ~RawNews.id.in_(list(protected_raw_ids)) if protected_raw_ids else True
-        )
+        referenced = db.query(VerifiedNews.raw_news_id).filter(VerifiedNews.raw_news_id.is_not(None))
+        raw_query = db.query(RawNews).filter(RawNews.published_at < threshold, ~RawNews.id.in_(referenced))
         raw_to_delete = raw_query.count()
         if raw_to_delete > 0:
             logger.info(f"Deleting {raw_to_delete} old RawNews records...")
@@ -74,15 +53,6 @@ def prune_old_data(days=10):
         else:
             logger.info("No old RawNews to delete.")
             
-        # 4. Cleanup old ReadHistory (optional but good for DB size)
-        # Keep 30 days of history?
-        history_threshold = datetime.utcnow() - timedelta(days=30)
-        history_query = db.query(ReadHistory).filter(ReadHistory.read_at < history_threshold)
-        history_to_delete = history_query.count()
-        if history_to_delete > 0:
-            logger.info(f"Deleting {history_to_delete} old ReadHistory records...")
-            history_query.delete(synchronize_session=False)
-
         db.commit()
         logger.info("Pruning completed successfully.")
         

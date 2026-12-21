@@ -170,11 +170,12 @@ Analyze and classify this article."""
             "government", "president", "prime minister", "parliament",
             "stock market", "economy", "war", "military", "terror",
             "death", "killed", "injured", "rescue", "evacuate",
-            "india", "modi", "announcement", "policy", "budget", "launch"
+            "announcement", "policy", "budget", "launch"
         ]
         
-        is_breaking = any(kw in title for kw in breaking_keywords)
-        is_high_impact = any(kw in title for kw in high_impact_keywords)
+        import re
+        is_breaking = any(re.search(r"\b" + re.escape(kw) + r"\b", title) for kw in breaking_keywords)
+        is_high_impact = any(re.search(r"\b" + re.escape(kw) + r"\b", title) for kw in high_impact_keywords)
         
         # Calculate recency
         published_at = article.get("published_at")
@@ -195,7 +196,7 @@ Analyze and classify this article."""
         
         # Classification logic - RELAXED FALLBACK
         # If it's recent (last 6 hours), we default to at least "Top Headline" to ensure dashboard population
-        if time_diff < 360:  # 6 hours
+        if 0 <= time_diff < 360:  # 6 hours
              if is_breaking:
                  classification = "Breaking News"
                  impact_score = 9
@@ -213,15 +214,11 @@ Analyze and classify this article."""
         return {
             "classification": classification,
             "breaking_headline": article.get("title", ""),
-            "what_happened": [
-                f"Core development: {article.get('title', '')[:80]}...",
-                f"This update highlights a pivotal moment for {article.get('category') or 'Industry'} stakeholders.",
-                "Observers are noting significant implications for future planning and policy."
-            ],
-            "why_matters": f"The development of '{article.get('title', '')[:60]}...' signals a major shift in {article.get('category') or 'this sector'} that could redefine current industry standards.",
-            "who_is_affected": f"General Public, Analysts, and Industry Observers specifically interested in {article.get('category') or 'Global News'}.",
-            "next_updates": ["Further details expected soon", "Official statements pending"],
-            "confidence_level": "Medium",
+            "what_happened": [],
+            "why_matters": "",
+            "who_is_affected": "",
+            "next_updates": [],
+            "confidence_level": "Unknown",
             "impact_score": impact_score,
             "recency_minutes": int(time_diff),
             "image_url": article.get("url_to_image") or article.get("image_url"),

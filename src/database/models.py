@@ -1,6 +1,7 @@
+import os
 from datetime import datetime, timedelta
 from typing import List, Optional
-from sqlalchemy import create_engine, Column, Integer, String, Text, Float, DateTime, Boolean, ForeignKey, JSON, Index
+from sqlalchemy import create_engine, Column, Integer, String, Text, Float, DateTime, Boolean, ForeignKey, JSON, Index, UniqueConstraint
 from sqlalchemy.ext.declarative import declarative_base
 from sqlalchemy.orm import relationship, sessionmaker
 from sqlalchemy import event
@@ -69,6 +70,7 @@ class VerifiedNews(Base):
     # New Perfection Fields
     translation_cache = Column(JSON, default=dict) # {lang: {title, why, impacted}}
     audio_url = Column(String, nullable=True) # Path to local TTS mp3
+    archived_at = Column(DateTime, nullable=True)
     
     raw_news = relationship("RawNews")
 
@@ -76,8 +78,18 @@ class VerifiedNews(Base):
     @property
     def image_url(self) -> Optional[str]:
         """Backward compatibility for templates and logic expecting image_url attribute."""
-        if self.raw_news and self.raw_news.url_to_image:
-            return self.raw_news.url_to_image
+        from src.collectors.feed_images import article_image
+        primary = article_image({"image_url": self.raw_news.url_to_image}) if self.raw_news else None
+        if primary:
+            return primary
+        if isinstance(self.analysis, dict):
+            image = article_image(self.analysis)
+            if image:
+                return image
+        if self.raw_news:
+            from src.collectors.feed_images import feed_image
+            return feed_image({"link": self.raw_news.url, "description": self.raw_news.description,
+                               "content": (self.raw_news.content or "")[:24000]})
         return None
 
     @property
@@ -119,6 +131,22 @@ class VerifiedNews(Base):
             "url": self.url,
             "image_url": self.image_url
         }
+
+class PublisherStory(Base):
+    """Server-collected stories outside the verified digest, for URL-based actions."""
+    __tablename__ = "publisher_stories"
+    ref = Column(String(64), primary_key=True)
+    snapshot = Column(JSON, nullable=False)
+    expires_at = Column(DateTime, nullable=False, index=True)
+
+
+class ArticleShare(Base):
+    __tablename__ = "article_shares"
+    token = Column(String(48), primary_key=True)
+    news_id = Column(Integer, ForeignKey("verified_news.id"), index=True)
+    expires_at = Column(DateTime, nullable=False, index=True)
+    snapshot = Column(JSON, nullable=False)
+
 
 class DailyDigest(Base):
     __tablename__ = "daily_digests"
@@ -166,12 +194,16 @@ class OTPVerification(Base):
 
 class User(Base):
     __tablename__ = "users"
+    __table_args__ = (Index("uq_users_push_token", "push_token", unique=True),
+                      Index("uq_users_verified_login_phone", "verified_login_phone", unique=True))
 
     id = Column(Integer, primary_key=True, index=True)
     firebase_uid = Column(String, unique=True, index=True)
     email = Column(String, nullable=True)
     phone = Column(String, nullable=True)
     push_token = Column(String, nullable=True)
+    verified_login_phone = Column(String, nullable=True)
+    notification_preferences = Column(JSON, nullable=True)
     bounty_points = Column(Integer, default=0)
     preferred_language = Column(String, default="english")
     bio = Column(Text, nullable=True)
@@ -190,6 +222,15 @@ class User(Base):
     saved_articles = relationship("SavedArticle", back_populates="user")
     read_history = relationship("ReadHistory", back_populates="user")
     tracked_topics = relationship("TopicTracking", back_populates="user")
+
+class PushRegistration(Base):
+    __tablename__ = "push_registrations"
+
+    token = Column(String(4096), primary_key=True)
+    user_id = Column(Integer, ForeignKey("users.id", ondelete="CASCADE"), nullable=False, index=True)
+    revocation_hash = Column(String(64), nullable=False, unique=True, index=True)
+    expires_at = Column(DateTime, nullable=False, index=True)
+
 
 class Subscription(Base):
     __tablename__ = "subscriptions"
@@ -302,6 +343,36 @@ class ProtocolHistory(Base):
     details = Column(Text, nullable=True)
     timestamp = Column(DateTime, default=datetime.utcnow)
 
+class ReaderNote(Base):
+    __tablename__ = "reader_notes"
+
+    id = Column(Integer, primary_key=True)
+    reader_uid = Column(String, nullable=False, index=True)
+    text = Column(Text, nullable=False)
+    url = Column(Text, nullable=False)
+    created_at = Column(DateTime, default=datetime.utcnow, nullable=False)
+
+
+class ArticleReport(Base):
+    __tablename__ = "article_reports"
+    __table_args__ = (UniqueConstraint("reader_uid", "article_ref", "reason"),)
+
+    id = Column(Integer, primary_key=True)
+    reader_uid = Column(String, nullable=False)
+    article_ref = Column(Text, nullable=False)
+    url = Column(Text)
+    reason = Column(String, nullable=False)
+    created_at = Column(DateTime, default=datetime.utcnow, nullable=False)
+
+
+class AdminSession(Base):
+    __tablename__ = "admin_sessions"
+
+    token_hash = Column(String(64), primary_key=True)
+    email = Column(String, nullable=False)
+    expires_at = Column(DateTime, nullable=False, index=True)
+
+
 class SystemConfig(Base):
     __tablename__ = "system_config"
     id = Column(Integer, primary_key=True, index=True)
@@ -317,8 +388,9 @@ else:
         DATABASE_URL,
         pool_pre_ping=True,    # Checks if connection is alive before using it
         pool_recycle=600,      # Recycles connections every 10 minutes to prevent stale pgBouncer links
-        pool_size=15,          # Cap baseline connection pool size
-        max_overflow=25,       # Maximum transient bursting connections
+        # Three web processes and one scheduler share the same PostgreSQL budget.
+        pool_size=12 if os.getenv("UNIARC_ROLE") in ("web", "scheduler") else 15,
+        max_overflow=8 if os.getenv("UNIARC_ROLE") in ("web", "scheduler") else 25,
         connect_args={
             "connect_timeout": 30,
             "application_name": "UniArcBackendPooling"
@@ -327,8 +399,8 @@ else:
 SessionLocal = sessionmaker(autocommit=False, autoflush=False, bind=engine)
 
 def init_db():
-    print(f"[DEBUG] Initializing database with engine: {engine.url}")
-    Base.metadata.create_all(bind=engine)
+    from src.utils.migrations import run_migrations
+    run_migrations(engine, Base.metadata)
 
 @event.listens_for(engine, "connect")
 def set_sqlite_pragma(dbapi_connection, connection_record):
@@ -336,4 +408,5 @@ def set_sqlite_pragma(dbapi_connection, connection_record):
         cursor = dbapi_connection.cursor()
         cursor.execute("PRAGMA journal_mode=WAL")
         cursor.execute("PRAGMA synchronous=NORMAL")
+        cursor.execute("PRAGMA foreign_keys=ON")
         cursor.close()

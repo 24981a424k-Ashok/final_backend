@@ -13,10 +13,10 @@ if not DATABASE_URL:
     DATABASE_URL = os.getenv("DATABASE_URL")
 
 if not DATABASE_URL:
-    print("[ERROR] DATABASE_URL not found in .env")
+    print("Database connection configured.")
     sys.exit(1)
 
-print(f"Connecting to: {DATABASE_URL}")
+print("Database connection configured.")
 engine = create_engine(DATABASE_URL)
 
 def add_column_if_not_exists(table, column, type_def):

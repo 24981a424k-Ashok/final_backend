@@ -1,0 +1,71 @@
+# Local deployment. Supply UNIARC_DB_PASSWORD and UNIARC_ADMIN_SECRET in a private env file.
+x-runtime: &runtime
+  image: uniarc-local:split
+  build: .
+  restart: unless-stopped
+  depends_on:
+    postgres:
+      condition: service_healthy
+    redis:
+      condition: service_healthy
+  volumes:
+    - app_data:/app/data
+  stop_grace_period: 90s
+x-settings: &settings
+  DATABASE_URL: postgresql://postgres:${UNIARC_DB_PASSWORD:?provide a hex password}@postgres/uniarc
+  REDIS_URL: redis://redis:6379/0
+  ADMIN_JWT_SECRET: ${UNIARC_ADMIN_SECRET:?provide an independent admin secret}
+  DATA_DIR_PATH: /app/data
+  PYTHON_DOTENV_DISABLED: '1'
+  PYTHONUNBUFFERED: '1'
+services:
+  postgres:
+    image: pgvector/pgvector:pg15
+    restart: unless-stopped
+    environment:
+      POSTGRES_PASSWORD: ${UNIARC_DB_PASSWORD:?provide a hex password}
+      POSTGRES_DB: uniarc
+    volumes:
+      - db_data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD", "pg_isready", "-U", "postgres", "-d", "uniarc"]
+      interval: 3s
+      timeout: 3s
+      retries: 20
+  redis:
+    image: redis:7-alpine
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 3s
+      timeout: 3s
+      retries: 20
+  web:
+    <<: *runtime
+    environment:
+      <<: *settings
+      UNIARC_ROLE: web
+    command: ["python", "-m", "uvicorn", "main:app", "--host", "0.0.0.0", "--port", "8000", "--workers", "3", "--backlog", "4096", "--timeout-keep-alive", "30", "--no-access-log"]
+    ports:
+      - "127.0.0.1:${UNIARC_LOCAL_PORT:-8000}:8000"
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/health', timeout=4).read()"]
+      interval: 15s
+      timeout: 6s
+      retries: 4
+      start_period: 45s
+  scheduler:
+    <<: *runtime
+    environment:
+      <<: *settings
+      UNIARC_ROLE: scheduler
+    command: ["python", "main.py", "scheduler"]
+    healthcheck:
+      test: ["CMD", "python", "-c", "import os, time, sys; sys.exit(time.time()-os.path.getmtime('/tmp/uniarc-scheduler-ready') > 40)"]
+      interval: 15s
+      timeout: 6s
+      retries: 4
+      start_period: 60s
+volumes:
+  db_data:
+  app_data:

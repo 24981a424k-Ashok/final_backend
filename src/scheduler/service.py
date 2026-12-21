@@ -1,0 +1,60 @@
+"""Standalone service for the single APScheduler instance in split mode."""
+import os
+import signal
+from contextlib import contextmanager
+from pathlib import Path
+from threading import Event
+
+from loguru import logger
+from sqlalchemy import text
+
+from src.database.models import engine, init_db
+
+# Separate from the per-edition transaction lock in task_scheduler.
+_SERVICE_LOCK = 178640422
+_HEARTBEAT = Path("/tmp/uniarc-scheduler-ready")
+
+
+@contextmanager
+def scheduler_lease():
+    if engine.dialect.name != "postgresql":
+        raise RuntimeError("The standalone scheduler requires a direct PostgreSQL connection")
+    # Detach the dedicated session so closing it always releases the session
+    # lock instead of returning a locked connection to SQLAlchemy's pool.
+    with engine.connect() as connection:
+        connection.detach()
+        acquired = connection.scalar(text("SELECT pg_try_advisory_lock(:key)"), {"key": _SERVICE_LOCK})
+        connection.commit()
+        if not acquired:
+            raise RuntimeError("Another UNIARC scheduler already owns this database")
+        yield connection
+
+
+def run_service(startup_tasks):
+    from src.config.firebase_config import initialize_firebase
+    from src.scheduler.task_scheduler import start_scheduler
+
+    stopping = Event()
+    for sig in (signal.SIGINT, signal.SIGTERM):
+        signal.signal(sig, lambda *_: stopping.set())
+    with scheduler_lease() as connection:
+        init_db()
+        initialize_firebase()
+        startup_tasks()
+        if stopping.is_set():
+            return
+        scheduler = start_scheduler()
+        logger.info("Standalone scheduler started, pid={}", os.getpid())
+        try:
+            while scheduler.running and not stopping.is_set():
+                # Never silently continue after loss of the lock connection.
+                connection.execute(text("SELECT 1"))
+                connection.commit()
+                _HEARTBEAT.touch()
+                stopping.wait(10)
+            if not stopping.is_set():
+                raise RuntimeError("Scheduler stopped unexpectedly")
+        finally:
+            _HEARTBEAT.unlink(missing_ok=True)
+            if scheduler.running:
+                scheduler.shutdown(wait=True)

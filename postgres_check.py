@@ -10,7 +10,7 @@ if not DATABASE_URL:
     print("DATABASE_URL not found in .env")
     exit(1)
 
-print(f"Connecting to: {DATABASE_URL.split('@')[1]}") # Print host only for safety
+print("Checking the configured database connection.")
 
 try:
     engine = create_engine(DATABASE_URL)
@@ -32,5 +32,5 @@ try:
             print(f"- {a[0]}")
             
 except Exception as e:
-    print(f"Database connection failed: {e}")
+    print(f"Database connection failed: {type(e).__name__}")
     exit(1)

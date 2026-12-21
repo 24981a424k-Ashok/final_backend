@@ -533,10 +533,18 @@
             }
         }
 
-        function performLogout() {
+        async function performLogout(revoke = true) {
+            const token = adminToken;
             localStorage.removeItem("admin_token");
             adminToken = null;
             showLogin();
+            if (revoke && token) {
+                try {
+                    await fetch(API_PREFIX + "/logout", { method: "POST", headers: { Authorization: "Bearer " + token } });
+                } catch (error) {
+                    console.warn("Could not revoke the admin session", error);
+                }
+            }
         }
 
         // API Calls Helper
@@ -548,7 +556,7 @@
             };
             const response = await fetch(`${API_PREFIX}${endpoint}`, { ...options, headers });
             if (response.status === 403 || response.status === 401) {
-                performLogout();
+                performLogout(false);
                 throw new Error("Session expired or unauthorized");
             }
             return response;

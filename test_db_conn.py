@@ -16,4 +16,4 @@ try:
     conn.close()
     print("[SUCCESS] Database connection works!")
 except Exception as e:
-    print(f"[FAILED] {e}")
+    print(f"[FAILED] {type(e).__name__}")

@@ -2,7 +2,7 @@ import logging
 import asyncio
 from datetime import datetime
 from typing import List, Optional, Dict, Any
-from fastapi import APIRouter, Request, Depends, HTTPException, Body
+from fastapi import APIRouter, Request, Depends, HTTPException, Body, Query
 from sqlalchemy.orm import Session
 from src.database.models import SessionLocal, VerifiedNews, Advertisement, Newspaper, ProtocolHistory, SystemConfig
 from pydantic import BaseModel
@@ -11,7 +11,7 @@ logger = logging.getLogger(__name__)
 router = APIRouter(prefix="/api/admin", tags=["Admin Portal"])
 from src.utils.redis_cache import redis_cache
 from src.database.session import get_db, SessionLocal
-from src.config.settings import ADMIN_EMAIL, ADMIN_PASSWORD
+from src.delivery.admin_auth import create_admin_session, verify_admin, revoke_admin_session, security
 from fastapi.responses import HTMLResponse
 from fastapi.templating import Jinja2Templates
 from fastapi import Request, BackgroundTasks
@@ -39,41 +39,35 @@ except Exception as e:
 
 templates = Jinja2Templates(directory=templates_dir)
 
-# --- Admin token from environment (NEVER hardcode in source) ---
-_ADMIN_TOKEN = os.getenv("ADMIN_JWT_SECRET", os.getenv("ADMIN_SECRET_TOKEN"))
-if not _ADMIN_TOKEN:
-    import secrets
-    _ADMIN_TOKEN = secrets.token_hex(32)
-    logger.warning("ADMIN_JWT_SECRET not in env! Generated a random token for this session. Set it in .env for persistence.")
-
-# --- Pydantic Schemas ---
 class LoginRequest(BaseModel):
     email: str
     password: str
 
-# --- Authentication ---
-# --- Authentication Middleware ---
-from fastapi.security import HTTPBearer, HTTPAuthorizationCredentials
-security = HTTPBearer()
-
-async def verify_admin(credentials: HTTPAuthorizationCredentials = Depends(security)):
-    # FIXED: Token read from environment, not hardcoded in source
-    if not _ADMIN_TOKEN or credentials.credentials != _ADMIN_TOKEN:
-        raise HTTPException(status_code=403, detail="Neural Access Denied: Unauthorized")
-    return True
 
 @router.post("/login")
 async def admin_login(payload: LoginRequest, db: Session = Depends(get_db)):
-    # FIXED: Compare against env-var credentials, no hardcoded fallbacks
-    if payload.email == ADMIN_EMAIL and payload.password == ADMIN_PASSWORD:
-        log_protocol_action(db, 'auth_success', 'admin', None, f"Admin Login: {payload.email}")
-        return {
-            "status": "success",
-            "token": _ADMIN_TOKEN,  # Read from env, not hardcoded
-            "role": "admin"
-        }
-    
-    raise HTTPException(status_code=401, detail="Neural Access Denied: Invalid Credentials")
+    token = create_admin_session(payload.email, payload.password, db)
+    log_protocol_action(db, "auth_success", "admin", None, "Admin login", admin_user=payload.email.strip().lower())
+    return {"status": "success", "token": token, "role": "admin"}
+
+
+@router.post("/logout")
+def admin_logout(auth: str = Depends(verify_admin), credentials=Depends(security),
+                 db: Session = Depends(get_db)):
+    revoke_admin_session(credentials.credentials, db)
+    return {"status": "success"}
+
+
+@router.get("/article-reports")
+def list_article_reports(limit: int = Query(50, ge=1, le=100), offset: int = Query(0, ge=0),
+                         db: Session = Depends(get_db), auth: str = Depends(verify_admin)):
+    from src.database.models import ArticleReport
+    rows = db.query(ArticleReport).order_by(ArticleReport.id.desc()).offset(offset).limit(limit).all()
+    return {"status": "success", "reports": [
+        {"id": row.id, "article_id": row.article_ref, "url": row.url, "reason": row.reason,
+         "created_at": row.created_at} for row in rows
+    ]}
+
 
 # --- UI Route ---
 @router.get("/dashboard", response_class=HTMLResponse)
@@ -83,7 +77,7 @@ async def serve_admin_dashboard(request: Request):
 
 # --- Analytics & Stats ---
 @router.get("/stats")
-async def get_admin_stats(db: Session = Depends(get_db), auth: bool = Depends(verify_admin)):
+async def get_admin_stats(db: Session = Depends(get_db), auth: str = Depends(verify_admin)):
     """Retrieve high-level system analytics for Play Store launch."""
     from src.database.models import User, VerifiedNews, RawNews, DailyDigest
     from datetime import datetime, timedelta
@@ -111,13 +105,14 @@ async def get_admin_stats(db: Session = Depends(get_db), auth: bool = Depends(ve
 
 
 # --- Audit Helper ---
-def log_protocol_action(db: Session, action: str, target: str, target_id: str = None, details: str = None):
+def log_protocol_action(db: Session, action: str, target: str, target_id: str = None, details: str = None,
+                        *, admin_user: str):
     try:
         new_log = ProtocolHistory(
             action=action,
             target_type=target,
             target_id=target_id,
-            admin_user="Ashok Reddy", # Superuser
+            admin_user=admin_user,
             details=details
         )
         db.add(new_log)
@@ -205,7 +200,7 @@ class NewspaperUpdate(BaseModel):
 
 # --- Article CRUD ---
 @router.get("/articles")
-async def get_admin_articles(category: Optional[str] = None, db: Session = Depends(get_db), auth: bool = Depends(verify_admin)):
+async def get_admin_articles(category: Optional[str] = None, db: Session = Depends(get_db), auth: str = Depends(verify_admin)):
     query = db.query(VerifiedNews)
     if category and category != "All":
         query = query.filter(VerifiedNews.category == category)
@@ -213,7 +208,7 @@ async def get_admin_articles(category: Optional[str] = None, db: Session = Depen
     return [a.to_dict() for a in articles]
 
 @router.post("/articles")
-async def create_admin_article(article: ArticleCreate, db: Session = Depends(get_db), auth: bool = Depends(verify_admin)):
+async def create_admin_article(article: ArticleCreate, db: Session = Depends(get_db), auth: str = Depends(verify_admin)):
     import uuid
     from src.database.models import RawNews, VerifiedNews
     
@@ -252,13 +247,18 @@ async def create_admin_article(article: ArticleCreate, db: Session = Depends(get
     db.commit()
     db.refresh(new_raw)
     
+    # Detect if category is a student category
+    student_cats = ["Scholarships & Internships", "Exams & Results", "Admissions & Courses", "Career & Jobs", "Education & Policy", "All Updates"]
+    is_student = (article.category in student_cats) or (article.sub_category and "student" in article.sub_category.lower())
+    sub_cat_val = article.sub_category or ("Student" if is_student else None)
+
     # 2. Create the VerifiedNews record linking back to raw_news
     new_art = VerifiedNews(
         raw_news_id=new_raw.id,
         title=article.title,
         content=content_val,
         category=article.category,
-        sub_category=article.sub_category,
+        sub_category=sub_cat_val,
         country=article.country,
         impact_score=article.impact_score,
         summary_bullets=summary_bullets,
@@ -275,6 +275,7 @@ async def create_admin_article(article: ArticleCreate, db: Session = Depends(get
         created_at=datetime.utcnow(),
         analysis={
             "is_manual": True,
+            "is_student": is_student,
             "access_link": article.access_link or "",
             "image_url": image_val
         }
@@ -283,13 +284,13 @@ async def create_admin_article(article: ArticleCreate, db: Session = Depends(get
     db.commit()
     db.refresh(new_art)
     
-    log_protocol_action(db, 'deploy', 'article', str(new_art.id), f"Manual Article: {article.title}")
+    log_protocol_action(db, 'deploy', 'article', str(new_art.id), f"Manual Article: {article.title}", admin_user=auth)
     await redis_cache.clear_pattern("uniarc:bootstrap:*")
     await redis_cache.clear_pattern("uniarc:student:*")
     return {"status": "success", "id": new_art.id}
 
 @router.delete("/articles/{article_id}")
-async def delete_admin_article(article_id: int, db: Session = Depends(get_db), auth: bool = Depends(verify_admin)):
+async def delete_admin_article(article_id: int, db: Session = Depends(get_db), auth: str = Depends(verify_admin)):
     from src.database.models import VerifiedNews, BreakingNews, SavedArticle, ReadHistory, FlaggedArticle, TrackNotification, TopicTracking, RawNews
     
     art = db.query(VerifiedNews).filter(VerifiedNews.id == article_id).first()
@@ -314,14 +315,14 @@ async def delete_admin_article(article_id: int, db: Session = Depends(get_db), a
                 db.delete(raw)
                 
         db.commit()
-        log_protocol_action(db, 'purge', 'article', str(article_id), f"Purged: {title}")
+        log_protocol_action(db, 'purge', 'article', str(article_id), f"Purged: {title}", admin_user=auth)
         await redis_cache.clear_pattern("uniarc:bootstrap:*")
         await redis_cache.clear_pattern("uniarc:student:*")
     return {"status": "purged"}
 
 
 @router.put("/articles/{article_id}")
-async def update_admin_article(article_id: int, payload: ArticleUpdate, db: Session = Depends(get_db), auth: bool = Depends(verify_admin)):
+async def update_admin_article(article_id: int, payload: ArticleUpdate, db: Session = Depends(get_db), auth: str = Depends(verify_admin)):
     from src.database.models import VerifiedNews, RawNews
     import json
     
@@ -402,18 +403,18 @@ async def update_admin_article(article_id: int, payload: ArticleUpdate, db: Sess
             art.raw_news.url_to_image = payload.image_url
 
     db.commit()
-    log_protocol_action(db, 'update', 'article', str(article_id), f"Updated: {art.title}")
+    log_protocol_action(db, 'update', 'article', str(article_id), f"Updated: {art.title}", admin_user=auth)
     await redis_cache.clear_pattern("uniarc:bootstrap:*")
     await redis_cache.clear_pattern("uniarc:student:*")
     return {"status": "success", "id": article_id}
 
 # --- Ad Management (CRUD) ---
 @router.get("/ads")
-async def get_admin_ads(db: Session = Depends(get_db), auth: bool = Depends(verify_admin)):
+async def get_admin_ads(db: Session = Depends(get_db), auth: str = Depends(verify_admin)):
     return db.query(Advertisement).order_by(Advertisement.created_at.desc()).all()
 
 @router.post("/ads")
-async def create_admin_ad(ad: AdCreate, db: Session = Depends(get_db), auth: bool = Depends(verify_admin)):
+async def create_admin_ad(ad: AdCreate, db: Session = Depends(get_db), auth: str = Depends(verify_admin)):
     new_ad = Advertisement(
         image_url=ad.image_url,
         caption=ad.caption,
@@ -425,24 +426,24 @@ async def create_admin_ad(ad: AdCreate, db: Session = Depends(get_db), auth: boo
     db.add(new_ad)
     db.commit()
     db.refresh(new_ad)
-    log_protocol_action(db, 'deploy', 'ad', str(new_ad.id), f"New Campaign Banner: {ad.caption}")
+    log_protocol_action(db, 'deploy', 'ad', str(new_ad.id), f"New Campaign Banner: {ad.caption}", admin_user=auth)
     await redis_cache.clear_pattern("uniarc:bootstrap:*")
     await redis_cache.clear_pattern("uniarc:student:*")
     return {"status": "success", "id": new_ad.id}
 
 @router.delete("/ads/{ad_id}")
-async def delete_admin_ad(ad_id: int, db: Session = Depends(get_db), auth: bool = Depends(verify_admin)):
+async def delete_admin_ad(ad_id: int, db: Session = Depends(get_db), auth: str = Depends(verify_admin)):
     ad = db.query(Advertisement).filter(Advertisement.id == ad_id).first()
     if ad:
         db.delete(ad)
         db.commit()
-        log_protocol_action(db, 'purge', 'ad', str(ad_id), "Purged campaign banner")
+        log_protocol_action(db, 'purge', 'ad', str(ad_id), "Purged campaign banner", admin_user=auth)
         await redis_cache.clear_pattern("uniarc:bootstrap:*")
         await redis_cache.clear_pattern("uniarc:student:*")
     return {"status": "purged"}
 
 @router.put("/ads/{ad_id}")
-async def update_admin_ad(ad_id: int, payload: AdUpdate, db: Session = Depends(get_db), auth: bool = Depends(verify_admin)):
+async def update_admin_ad(ad_id: int, payload: AdUpdate, db: Session = Depends(get_db), auth: str = Depends(verify_admin)):
     ad = db.query(Advertisement).filter(Advertisement.id == ad_id).first()
     if not ad:
         raise HTTPException(status_code=404, detail="Ad campaign banner not found")
@@ -463,18 +464,18 @@ async def update_admin_ad(ad_id: int, payload: AdUpdate, db: Session = Depends(g
         ad.is_active = payload.is_active
         
     db.commit()
-    log_protocol_action(db, 'update', 'ad', str(ad_id), f"Updated campaign banner: {ad.caption}")
+    log_protocol_action(db, 'update', 'ad', str(ad_id), f"Updated campaign banner: {ad.caption}", admin_user=auth)
     await redis_cache.clear_pattern("uniarc:bootstrap:*")
     await redis_cache.clear_pattern("uniarc:student:*")
     return {"status": "success", "id": ad_id}
 
 # --- Source Management ---
 @router.get("/newspapers")
-async def get_admin_sources(db: Session = Depends(get_db), auth: bool = Depends(verify_admin)):
+async def get_admin_sources(db: Session = Depends(get_db), auth: str = Depends(verify_admin)):
     return db.query(Newspaper).all()
 
 @router.post("/newspapers")
-async def create_admin_source(source: NewspaperCreate, db: Session = Depends(get_db), auth: bool = Depends(verify_admin)):
+async def create_admin_source(source: NewspaperCreate, db: Session = Depends(get_db), auth: str = Depends(verify_admin)):
     existing = db.query(Newspaper).filter(Newspaper.url == source.url).first()
     if existing:
         raise HTTPException(status_code=400, detail="Newspaper source URL already exists.")
@@ -489,11 +490,11 @@ async def create_admin_source(source: NewspaperCreate, db: Session = Depends(get
     db.add(new_source)
     db.commit()
     db.refresh(new_source)
-    log_protocol_action(db, 'deploy', 'source', str(new_source.id), f"Registered source: {source.name}")
+    log_protocol_action(db, 'deploy', 'source', str(new_source.id), f"Registered source: {source.name}", admin_user=auth)
     return {"status": "success", "id": new_source.id}
 
 @router.put("/newspapers/{source_id}")
-async def update_admin_source(source_id: int, payload: NewspaperUpdate, db: Session = Depends(get_db), auth: bool = Depends(verify_admin)):
+async def update_admin_source(source_id: int, payload: NewspaperUpdate, db: Session = Depends(get_db), auth: str = Depends(verify_admin)):
     source = db.query(Newspaper).filter(Newspaper.id == source_id).first()
     if not source:
         raise HTTPException(status_code=404, detail="Newspaper source not found")
@@ -513,21 +514,21 @@ async def update_admin_source(source_id: int, payload: NewspaperUpdate, db: Sess
         source.logo_color = payload.logo_color
         
     db.commit()
-    log_protocol_action(db, 'update', 'source', str(source_id), f"Updated source: {source.name}")
+    log_protocol_action(db, 'update', 'source', str(source_id), f"Updated source: {source.name}", admin_user=auth)
     return {"status": "success", "id": source_id}
 
 @router.delete("/newspapers/{source_id}")
-async def delete_admin_source(source_id: int, db: Session = Depends(get_db), auth: bool = Depends(verify_admin)):
+async def delete_admin_source(source_id: int, db: Session = Depends(get_db), auth: str = Depends(verify_admin)):
     source = db.query(Newspaper).filter(Newspaper.id == source_id).first()
     if source:
         db.delete(source)
         db.commit()
-        log_protocol_action(db, 'purge', 'source', str(source_id), f"Unregistered source: {source.name}")
+        log_protocol_action(db, 'purge', 'source', str(source_id), f"Unregistered source: {source.name}", admin_user=auth)
     return {"status": "purged"}
 
 # --- System Audit & History ---
 @router.post("/refresh-digest")
-async def force_intelligence_sync(db: Session = Depends(get_db), auth: bool = Depends(verify_admin)):
+async def force_intelligence_sync(db: Session = Depends(get_db), auth: str = Depends(verify_admin)):
     try:
         from src.scheduler.task_scheduler import run_news_cycle
         import threading
@@ -542,24 +543,24 @@ async def force_intelligence_sync(db: Session = Depends(get_db), auth: bool = De
                 logger.error(f"Background Sync Failed: {e}")
 
         threading.Thread(target=run_sync, daemon=True).start()
-        log_protocol_action(db, 'sync_trigger', 'intelligence_nodes', None, "Manual Intelligence Refresh Initiated")
+        log_protocol_action(db, 'sync_trigger', 'intelligence_nodes', None, "Manual Intelligence Refresh Initiated", admin_user=auth)
         return {"status": "sync_initiated", "message": "Neural nodes are fetching fresh intelligence."}
     except Exception as e:
         logger.error(f"Sync Trigger Failed: {e}")
         raise HTTPException(status_code=500, detail=str(e))
 
 @router.get("/history")
-async def get_admin_history(db: Session = Depends(get_db), auth: bool = Depends(verify_admin)):
+async def get_admin_history(db: Session = Depends(get_db), auth: str = Depends(verify_admin)):
     return db.query(ProtocolHistory).order_by(ProtocolHistory.timestamp.desc()).limit(100).all()
 
 # --- Config Management ---
 @router.get("/config")
-async def get_admin_config(db: Session = Depends(get_db), auth: bool = Depends(verify_admin)):
+async def get_admin_config(db: Session = Depends(get_db), auth: str = Depends(verify_admin)):
     configs = db.query(SystemConfig).all()
     return {c.config_key: c.config_value for c in configs}
 
 @router.post("/config")
-async def update_admin_config(payload: Dict[str, str], db: Session = Depends(get_db), auth: bool = Depends(verify_admin)):
+async def update_admin_config(payload: Dict[str, str], db: Session = Depends(get_db), auth: str = Depends(verify_admin)):
     for key, value in payload.items():
         cfg = db.query(SystemConfig).filter(SystemConfig.config_key == key).first()
         if cfg:
@@ -567,37 +568,52 @@ async def update_admin_config(payload: Dict[str, str], db: Session = Depends(get
         else:
             db.add(SystemConfig(config_key=key, config_value=value))
     db.commit()
-    log_protocol_action(db, 'config_update', 'system', None, f"Updated System Parameters: {list(payload.keys())}")
+    log_protocol_action(db, 'config_update', 'system', None, f"Updated System Parameters: {list(payload.keys())}", admin_user=auth)
     return {"status": "updated"}
 
 # --- Pipeline & Key Pool Control ---
 @router.post("/trigger-ingest")
-async def trigger_news_ingestion(db: Session = Depends(get_db), auth: bool = Depends(verify_admin)):
+async def trigger_news_ingestion(db: Session = Depends(get_db), auth: str = Depends(verify_admin)):
     try:
         from src.scheduler.task_scheduler import run_news_cycle
         import threading
         # Launch cycle asynchronously in the background
         threading.Thread(target=lambda: asyncio.run(run_news_cycle()), daemon=True).start()
-        log_protocol_action(db, 'ingest_trigger', 'news_pipeline', None, "Manual News Ingestion Pipeline Started")
+        log_protocol_action(db, 'ingest_trigger', 'news_pipeline', None, "Manual News Ingestion Pipeline Started", admin_user=auth)
         return {"status": "success", "message": "News ingestion cycle running in background."}
     except Exception as e:
         logger.error(f"Ingestion trigger failed: {e}")
         raise HTTPException(status_code=500, detail=str(e))
 
 @router.post("/clear-cache")
-async def clear_translation_cache(db: Session = Depends(get_db), auth: bool = Depends(verify_admin)):
+async def clear_translation_cache(db: Session = Depends(get_db), auth: str = Depends(verify_admin)):
+    from src.delivery.web_dashboard import _BOOTSTRAP_SNAPSHOT_PREFIX, _AI_BRIEFS_CACHE
+    from src.config.settings import DATA_DIR
+
     try:
         num_updated = db.query(VerifiedNews).update({VerifiedNews.translation_cache: {}})
+        snapshots = db.query(SystemConfig).filter(SystemConfig.config_key.startswith(
+            _BOOTSTRAP_SNAPSHOT_PREFIX, autoescape=True
+        )).delete(synchronize_session=False)
         db.commit()
-        log_protocol_action(db, 'clear_cache', 'translation_cache', None, f"Cleared translation cache for {num_updated} articles")
-        return {"status": "success", "articles_cleared": num_updated}
-    except Exception as e:
+        for filename in ("external_translations.json", "external_translations_v2.json"):
+            (DATA_DIR / filename).unlink(missing_ok=True)
+        _AI_BRIEFS_CACHE.clear()
+        cleared = await asyncio.gather(*(redis_cache.clear_pattern(pattern) for pattern in (
+            "uniarc:article:*", "uniarc:bootstrap:*", "uniarc:student:page:*"
+        )))
+        log_protocol_action(db, "clear_cache", "translation_cache", None,
+                            f"Cleared translations for {num_updated} articles and {snapshots} snapshots", admin_user=auth)
+        return {"status": "success" if all(cleared) else "partial", "articles_cleared": num_updated,
+                "snapshots_cleared": snapshots, "response_caches_cleared": all(cleared)}
+    except Exception as exc:
         db.rollback()
-        logger.error(f"Cache clear failed: {e}")
-        raise HTTPException(status_code=500, detail=str(e))
+        logger.exception("Cache clear failed")
+        raise HTTPException(status_code=500, detail="Cache clear failed") from exc
+
 
 @router.get("/keypool-status")
-async def get_keypool_status(auth: bool = Depends(verify_admin)):
+async def get_keypool_status(auth: str = Depends(verify_admin)):
     from src.config import settings
     
     openai_keys = []

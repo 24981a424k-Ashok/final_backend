@@ -18,6 +18,7 @@ import uvicorn
 from contextlib import asynccontextmanager
 from fastapi import FastAPI, Request, Response
 from fastapi.middleware.cors import CORSMiddleware
+from src.delivery.reader_batch import PublicReadBatch
 from fastapi.responses import FileResponse, HTMLResponse
 from loguru import logger
 # pyrefly: ignore [missing-import]
@@ -26,12 +27,26 @@ import sentry_sdk
 from sentry_sdk.integrations.fastapi import FastApiIntegration
 from src.config.settings import SENTRY_DSN
 
+def _sanitize_sentry_event(event, hint):
+    request = event.get("request", {})
+    event["request"] = {"method": request.get("method")} if request.get("method") else {}
+    event.pop("user", None)
+    event.pop("extra", None)
+    event.pop("breadcrumbs", None)
+    for entry in (event.get("exception") or {}).get("values", []):
+        entry["value"] = entry.get("type", "Exception")
+    return event
+
+
 if SENTRY_DSN:
     sentry_sdk.init(
         dsn=SENTRY_DSN,
         integrations=[FastApiIntegration()],
         traces_sample_rate=1.0,
-        send_default_pii=True
+        send_default_pii=False,
+        include_local_variables=False,
+        before_send=_sanitize_sentry_event,
+        before_send_transaction=_sanitize_sentry_event
     )
     logger.info("Sentry SDK initialized successfully.")
 else:
@@ -72,6 +87,38 @@ class EndpointFilter(logging.Filter):
 
 logging.getLogger("uvicorn.access").addFilter(EndpointFilter())
 
+def _background_startup_tasks():
+    try:
+        from seed_newspapers import seed_newspapers
+        seed_newspapers()
+    except Exception as e:
+        logger.error(f"Newspaper seeding failed: {e}")
+
+    try:
+        from src.utils.fix_data import fix_data
+        fix_data()
+    except Exception as e:
+        logger.error(f"Data fix failed: {e}")
+
+    try:
+        from src.database.models import SessionLocal, VerifiedNews, SystemConfig
+        db_cfg = SessionLocal()
+        if db_cfg.query(SystemConfig).count() == 0:
+            logger.info("Initializing SystemConfig defaults...")
+            defaults = [
+                SystemConfig(config_key="show_scholarships", config_value="true"),
+                SystemConfig(config_key="show_exams", config_value="true"),
+                SystemConfig(config_key="show_admissions", config_value="true"),
+                SystemConfig(config_key="show_career", config_value="true"),
+                SystemConfig(config_key="maintenance_mode", config_value="false"),
+                SystemConfig(config_key="app_version", config_value="1.0.0"),
+            ]
+            db_cfg.add_all(defaults)
+            db_cfg.commit()
+        db_cfg.close()
+    except Exception as e:
+        logger.error(f"SystemConfig seeding failed: {e}")
+
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     logger.info("Starting AI News Intelligence Agent (Backend API)...")
@@ -82,53 +129,13 @@ async def lifespan(app: FastAPI):
     from src.config.firebase_config import initialize_firebase
     initialize_firebase()
 
-    def _background_startup_tasks():
-        try:
-            from seed_newspapers import seed_newspapers
-            seed_newspapers()
-        except Exception as e:
-            logger.error(f"Newspaper seeding failed: {e}")
-
-        try:
-            from src.utils.fix_data import fix_data
-            fix_data()
-        except Exception as e:
-            logger.error(f"Data fix failed: {e}")
-
-        try:
-            from src.database.models import SessionLocal, VerifiedNews, SystemConfig
-            db_cfg = SessionLocal()
-            if db_cfg.query(SystemConfig).count() == 0:
-                logger.info("Initializing SystemConfig defaults...")
-                defaults = [
-                    SystemConfig(config_key="show_scholarships", config_value="true"),
-                    SystemConfig(config_key="show_exams", config_value="true"),
-                    SystemConfig(config_key="show_admissions", config_value="true"),
-                    SystemConfig(config_key="show_career", config_value="true"),
-                    SystemConfig(config_key="maintenance_mode", config_value="false"),
-                    SystemConfig(config_key="app_version", config_value="1.0.0"),
-                ]
-                db_cfg.add_all(defaults)
-                db_cfg.commit()
-            db_cfg.close()
-        except Exception as e:
-            logger.error(f"SystemConfig seeding failed: {e}")
-
-        db_news = SessionLocal()
-        try:
-            from src.database.models import VerifiedNews
-            # If the database is empty or very old (stale), trigger a cycle immediately
-            news_count = db_news.query(VerifiedNews).count()
-            if news_count == 0:
-                logger.info("Empty database detected. Triggering immediate 15-minute news cycle...")
-                from src.scheduler.task_scheduler import run_news_cycle
-                asyncio.run(run_news_cycle())
-            else:
-                logger.info(f"Database has {news_count} articles. Scheduler will handle updates.")
-        except Exception as e:
-            logger.error(f"Failed to auto-trigger news cycle: {e}")
-        finally:
-            db_news.close()
+    role = os.environ.get("UNIARC_ROLE", "combined")
+    if role == "web":
+        logger.info("Web-only worker ready, pid={}", os.getpid())
+        yield
+        return
+    if role != "combined":
+        raise RuntimeError("Use the scheduler command for the scheduler role")
 
     import threading
     threading.Thread(target=_background_startup_tasks, daemon=True).start()
@@ -147,33 +154,32 @@ async def lifespan(app: FastAPI):
 app = FastAPI(title="AI News Intelligence Agent - Backend API", lifespan=lifespan)
 
 import traceback
+import json
+import uuid
 from fastapi.responses import JSONResponse
 from src.services.resend_email import ResendEmailManager
 
 @app.exception_handler(Exception)
 async def global_exception_handler(request: Request, exc: Exception):
-    # Retrieve exception details
     error_type = type(exc).__name__
-    error_msg = str(exc)
-    traceback_str = traceback.format_exc()
-    context_details = f"Method: {request.method} | URL: {request.url}"
-    
-    # 1. Log locally
-    logger.exception(f"Unhandled exception caught on endpoint: {exc}")
-    
-    # 2. Dispatch via our custom Resend warning engine (run in background to avoid hanging the client)
+    route = getattr(request.scope.get("route"), "path", "<unmatched>")
+    request_id = uuid.uuid4().hex
+    context_details = f"{request.method} {route} (request {request_id})"
+    traceback_str = "\n".join(f"{frame.name}:{frame.lineno}" for frame in traceback.extract_tb(exc.__traceback__))
+    logger.error("Unhandled {} on {}", error_type, context_details)
+
     try:
         email_mgr = ResendEmailManager()
-        # Trigger sending the premium HTML developer email alert
-        email_mgr.send_developer_error_alert(
+        await asyncio.to_thread(
+            email_mgr.send_developer_error_alert,
             error_type=error_type,
-            error_msg=error_msg,
+            error_msg="See safe diagnostic frames and request ID.",
             traceback_str=traceback_str,
-            context_details=context_details
+            context_details=context_details,
         )
     except Exception as email_err:
-        logger.error(f"Failed to dispatch developer alert email: {email_err}")
-        
+        logger.warning("Developer alert failed ({})", type(email_err).__name__)
+
     # 3. Return a premium production-safe JSON response to prevent API locks
     return JSONResponse(
         status_code=500,
@@ -185,44 +191,47 @@ async def global_exception_handler(request: Request, exc: Exception):
     )
 
 @app.get("/api/v2/system/health")
-async def system_health():
-    """Diagnostic endpoint to verify if the 15-minute cycle is alive."""
-    from src.database.models import SessionLocal, VerifiedNews, SystemConfig
-    from src.config.settings import DATABASE_URL
-    import datetime
-    
-    db = SessionLocal()
-    last_run = "Never"
+def system_health():
+    """Reader-safe deployment health with separate attempt and success timestamps."""
+    from datetime import datetime
+    from src.database.models import SessionLocal, VerifiedNews, SystemConfig, engine
+
+    cycle_keys = ("last_news_cycle_run", "last_news_cycle_attempt", "last_news_cycle_status", "last_news_cycle_collection")
+    settings = {}
+    count = 0
+    last_id, created = None, None
+    database_status = "Connected"
     try:
-        count = db.query(VerifiedNews).count()
-        last_article = db.query(VerifiedNews).order_by(VerifiedNews.id.desc()).first()
-        db_status = "Connected"
-        
-        cfg = db.query(SystemConfig).filter(SystemConfig.config_key == "last_news_cycle_run").first()
-        if cfg:
-            last_run = cfg.config_value
-    except Exception as e:
-        count = 0
-        last_article = None
-        db_status = f"Error: {str(e)}"
-    finally:
-        db.close()
-        
+        with SessionLocal() as db:
+            count = db.query(VerifiedNews).count()
+            row = db.query(VerifiedNews.id, VerifiedNews.created_at).order_by(VerifiedNews.id.desc()).first()
+            if row:
+                last_id, created = row
+            settings = dict(db.query(SystemConfig.config_key, SystemConfig.config_value).filter(
+                SystemConfig.config_key.in_(cycle_keys)
+            ).all())
+    except Exception:
+        logger.exception("Database health check failed")
+        database_status = "Unavailable"
+    state = settings.get("last_news_cycle_status", "unknown")
     return {
-        "status": "online",
-        "timestamp": datetime.datetime.utcnow().isoformat(),
+        "status": "degraded" if database_status != "Connected" or state in (
+            "failed", "no_articles", "no_digest", "translation_pending", "collection_partial", "unknown"
+        ) else "online",
+        "timestamp": datetime.utcnow().isoformat(),
         "database": {
-            "status": db_status,
-            "type": "Postgres/Supabase" if "supabase" in DATABASE_URL.lower() else "Local SQLite",
-            "article_count": count,
-            "last_article_id": last_article.id if last_article else None,
-            "last_article_time": last_article.created_at.isoformat() if last_article and hasattr(last_article, 'created_at') else "Unknown"
+            "status": database_status, "type": engine.dialect.name, "article_count": count,
+            "last_article_id": last_id, "last_article_time": created.isoformat() if created else "Unknown",
         },
         "scheduler": {
-            "last_run": last_run,
-            "interval": "15 Minutes"
-        }
+            "last_run": settings.get("last_news_cycle_run", "Never"),
+            "last_attempt": settings.get("last_news_cycle_attempt"),
+            "status": state,
+            "collection": json.loads(settings.get("last_news_cycle_collection") or "{}"),
+            "interval": "15 Minutes",
+        },
     }
+
 
 # --- CORS FOR ANDROID .AAB & DECOUPLED FRONTEND ---
 # Using allow_credentials=False is required by the CORS protocol when using allow_origins=["*"].
@@ -243,18 +252,37 @@ app.include_router(dashboard_router)
 app.include_router(admin_router)
 
 
+_maintenance_reads = {}
+
+
+def _read_maintenance():
+    from src.database.models import SessionLocal, SystemConfig
+    with SessionLocal() as db:
+        mode = db.query(SystemConfig.config_value).filter_by(config_key="maintenance_mode").scalar()
+        return (mode or "").lower() == "true"
+
+
+async def _maintenance_enabled():
+    # Group simultaneous flag checks only. Never share authenticated responses.
+    loop = asyncio.get_running_loop()
+    if loop not in _maintenance_reads:
+        async def read():
+            try:
+                await asyncio.sleep(0.005)
+            finally:
+                _maintenance_reads.pop(loop, None)
+            return await asyncio.to_thread(_read_maintenance)
+        _maintenance_reads[loop] = loop.create_task(read())
+    return await asyncio.shield(_maintenance_reads[loop])
+
+
 @app.middleware("http")
 async def maintenance_middleware(request: Request, call_next):
     skip_paths = ["/api/admin", "/admin", "/static", "/health", "/favicon.ico"]
     if any(request.url.path.startswith(path) for path in skip_paths):
         return await call_next(request)
     try:
-        from src.database.models import SessionLocal, SystemConfig
-        db = SessionLocal()
-        mode = db.query(SystemConfig).filter(SystemConfig.config_key == "maintenance_mode").first()
-        is_maintenance = mode and mode.config_value.lower() == "true"
-        db.close()
-        if is_maintenance:
+        if await _maintenance_enabled():
             return HTMLResponse(content="""
                 <!DOCTYPE html><html><head><title>Maintenance</title></head>
                 <body style="background:#020617;color:white;font-family:sans-serif;text-align:center;padding:4rem;">
@@ -265,6 +293,8 @@ async def maintenance_middleware(request: Request, call_next):
         logger.error(f"Maintenance check failed: {e}")
     return await call_next(request)
 
+app.add_middleware(PublicReadBatch)
+
 # Re-enable backend static file serving specifically for user-uploaded images and generated graphics
 from fastapi.staticfiles import StaticFiles
 
@@ -274,6 +304,9 @@ from src.config.settings import DATA_DIR
 audio_dir = DATA_DIR / "audio"
 audio_dir.mkdir(parents=True, exist_ok=True)
 app.mount("/static/audio", StaticFiles(directory=str(audio_dir)), name="static_audio")
+profile_dir = DATA_DIR / "profiles"
+profile_dir.mkdir(parents=True, exist_ok=True)
+app.mount("/static/profiles", StaticFiles(directory=str(profile_dir)), name="static_profiles")
 
 static_path = os.path.join(BACKEND_DIR, "static")
 if os.path.exists(static_path):
@@ -290,7 +323,10 @@ async def health_check():
 def main():
     if len(sys.argv) > 1:
         command = sys.argv[1]
-        if command == "run-once":
+        if command == "scheduler":
+            from src.scheduler.service import run_service
+            run_service(_background_startup_tasks)
+        elif command == "run-once":
             logger.info("Running manual news cycle...")
             from src.scheduler.task_scheduler import run_news_cycle
             asyncio.run(run_news_cycle())

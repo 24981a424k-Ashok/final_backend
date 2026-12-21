@@ -1,4 +1,5 @@
 import logging
+from functools import lru_cache
 import random
 import json
 import asyncio
@@ -6,22 +7,104 @@ import time
 import httpx
 import re
 import html
+import hashlib
+from pathlib import Path
+from tempfile import NamedTemporaryFile
+from threading import Lock
+from sqlalchemy import Text, cast
 from typing import List, Dict, Any, Union
 from openai import AsyncOpenAI
+from lingua import Language, LanguageDetectorBuilder
 from src.config import settings
 from src.database.models import SessionLocal, VerifiedNews
 
 logger = logging.getLogger(__name__)
+_EXTERNAL_CACHE_LOCK = Lock()
+LANGUAGE_CODES = dict(zip(
+    "en hi te ta ml kn mr bn gu es fr de ar zh ja ko pa pt tr ru it vi id or as nl sv th pl ur uk fa el ro tl ms he fi hu cs".split(),
+    "english hindi telugu tamil malayalam kannada marathi bengali gujarati spanish french german arabic chinese japanese korean punjabi portuguese turkish russian italian vietnamese indonesian odia assamese dutch swedish thai polish urdu ukrainian persian greek romanian tagalog malay hebrew finnish hungarian czech".split(),
+))
+_DETECTION_LANGUAGES = {
+    member: code.lower() for member in Language.all()
+    if (code := member.iso_code_639_1.name).lower() in LANGUAGE_CODES
+}
+_SHARED_SCRIPTS = {"hindi", "marathi", "arabic", "persian", "urdu", "russian", "ukrainian", "chinese", "japanese", "bengali", "assamese"}
+_LANGUAGE_ALIASES = {"ka": "kn", "zh-cn": "zh", "zh-tw": "zh", "fil": "tl", "oriya": "or"}
+_STORY_FIELDS = {
+    "t": ("title", "headline", "news_headline"),
+    "b": ("bullets", "summary_bullets", "intelligence_summary"),
+    "w": ("why", "why_it_matters"),
+    "m": ("summary",),
+    "a": ("affected", "who_is_affected"),
+    "c": ("content", "description"),
+    "s": ("short_impact", "short_term", "short_term_impact"),
+    "l": ("long_impact", "long_term", "long_term_impact"),
+}
+
+
+def normalize_language(value: str | None) -> str:
+    lang = (value or "english").strip().lower().replace("_", "-") or "english"
+    lang = _LANGUAGE_ALIASES.get(lang, lang)
+    return LANGUAGE_CODES.get(lang, lang)
+
+
+@lru_cache(maxsize=1)
+def _language_detector():
+    return LanguageDetectorBuilder.from_languages(*_DETECTION_LANGUAGES).build()
+
+
+@lru_cache(maxsize=8192)
+def _detect_language(text):
+    bengali_letters = re.findall(r"[\u0980-\u09FF]", text)
+    if len(bengali_letters) >= 3 and re.search(r"[ৰৱ]", text):
+        return "assamese"
+    # Hindi and Marathi share Devanagari. Short Hindi headlines can be
+    # misclassified even with several unambiguous Hindi function words.
+    if re.search(r"[\u0900-\u097f]", text):
+        words = set(re.findall(r"[\u0900-\u0963]+", text))
+        hindi = words.intersection("की का के में है हैं से को बाद लिए पर और".split())
+        marathi = words.intersection("आहे आहेत आणि मध्ये या करण्यात".split())
+        if len(hindi) >= 2 and not marathi:
+            return "hindi"
+    words = set(re.findall(r"[a-z]+", text.casefold()))
+    if words & {"biaya", "kualitas", "kantor", "universitas", "jadwal", "berita"} and words & {"dan", "dapat", "untuk", "yang", "pada"}:
+        return "indonesian"
+    match = _language_detector().detect_language_of(text)
+    return LANGUAGE_CODES.get(_DETECTION_LANGUAGES.get(match))
+
+
+def _story_text(story):
+    fields = {}
+    for key, aliases in _STORY_FIELDS.items():
+        value = next((story[name] for name in aliases if story.get(name)), None)
+        if key == "b":
+            values = [value] if isinstance(value, str) else value
+            if isinstance(values, list):
+                bullets = [text.strip() for text in values if isinstance(text, str) and text.strip()]
+                if bullets:
+                    fields[key] = bullets
+        elif isinstance(value, str) and value.strip():
+            fields[key] = value.strip()
+    if fields.get("m") == fields.get("w"):
+        fields.pop("m", None)
+    return fields
 
 
 GROQ_BASE_URL = "https://api.groq.com/openai/v1"
-GROQ_MODEL = "llama-3.3-70b-versatile"
+GROQ_MODEL = settings.GROQ_TRANSLATION_MODEL
 HF_NLLB_URL = "https://api-inference.huggingface.co/models/facebook/nllb-200-distilled-600M"
+
+def _number_facts(text):
+    import unicodedata
+    text = "".join(str(unicodedata.decimal(c)) if c.isdecimal() else c for c in text)
+    text = text.replace("\u2212", "-").replace("\u066a", "%").replace("\u066b", ".")
+    return sorted(re.findall(r"(?<!\d)[+-]?\d+(?:[.,]\d+)*(?:\s*%)?", re.sub(r"\s+%", "%", text)))
+
 
 class NewsTranslator:
     def __init__(self):
         # 1. Gather unique non-empty keys from settings pools
-        self.openai_keys = list(dict.fromkeys([k for k in settings.OPENAI_API_KEYS if k]))
+        self.openai_keys = list(dict.fromkeys([k for k in settings.TRANSLATION_KEYS if k]))
         self.groq_keys = list(dict.fromkeys([k for k in settings.GROQ_API_KEYS if k]))
         
         # Combined Pool for high-speed rotation
@@ -31,12 +114,10 @@ class NewsTranslator:
         # 2. Key Status Tracking (To prevent spamming dead/limited keys)
         self._key_status = {}
         
-        # REDUCED CONCURRENCY: Higher stability
-        self._concurrency_limit = asyncio.Semaphore(5) 
         
         # NLLB Language Mapping
         self.nllb_map = {
-            "Telugu": "tel_Telu", "Hindi": "hin_Deva", "Tamil": "tam_Taml",
+            "English": "eng_Latn", "Telugu": "tel_Telu", "Hindi": "hin_Deva", "Tamil": "tam_Taml",
             "Kannada": "kan_Knda", "Malayalam": "mal_Mlym", "Marathi": "mar_Deva",
             "Bengali": "ben_Beng", "Gujarati": "guj_Gujr", "Arabic": "arb_Arab",
             "Japanese": "jpn_Jpan", "Spanish": "spa_Latn", "French": "fra_Latn",
@@ -92,8 +173,7 @@ class NewsTranslator:
             logger.warning("No NVIDIA keys found. NVIDIA translation fallback will be disabled.")
         
         # 3. External Cache (for items with ID 0)
-        from pathlib import Path
-        self.external_cache_path = settings.DATA_DIR / "external_translations.json"
+        self.external_cache_path = settings.DATA_DIR / "external_translations_v2.json"
         self._external_cache = {}
         self._load_external_cache()
 
@@ -101,26 +181,36 @@ class NewsTranslator:
         try:
             if self.external_cache_path.exists():
                 with open(self.external_cache_path, "r", encoding="utf-8") as f:
-                    self._external_cache = json.load(f)
+                    saved = json.load(f)
+                    self._external_cache = saved if isinstance(saved, dict) else {}
+            else:
+                self._external_cache = {}
         except Exception as e:
             logger.error(f"Failed to load external translation cache: {e}")
 
-    def _save_external_cache(self):
-        try:
-            # Basic pruning: keep it under 5000 items
+    def _save_external_cache(self, updates):
+        with _EXTERNAL_CACHE_LOCK:
+            self._load_external_cache()
+            self._external_cache.update(updates)
             if len(self._external_cache) > 5000:
-                keys = list(self._external_cache.keys())
-                self._external_cache = {k: self._external_cache[k] for k in keys[-3000:]}
-                
-            with open(self.external_cache_path, "w", encoding="utf-8") as f:
-                json.dump(self._external_cache, f, ensure_ascii=False, indent=2)
-        except Exception as e:
-            logger.error(f"Failed to save external translation cache: {e}")
+                self._external_cache = dict(list(self._external_cache.items())[-3000:])
+            temporary_path = None
+            try:
+                with NamedTemporaryFile(
+                    mode="w", encoding="utf-8", dir=self.external_cache_path.parent, delete=False
+                ) as stream:
+                    temporary_path = Path(stream.name)
+                    json.dump(self._external_cache, stream, ensure_ascii=False)
+                temporary_path.replace(self.external_cache_path)
+            finally:
+                if temporary_path is not None:
+                    temporary_path.unlink(missing_ok=True)
 
     def is_already_in_lang(self, text: str, target_lang: str) -> bool:
         if not text or not target_lang:
             return False
-            
+
+        target_lang = normalize_language(target_lang)
         lang_unicode_ranges = {
             "Hindi": r"[\u0900-\u097F]",
             "Telugu": r"[\u0c00-\u0c7F]",
@@ -138,25 +228,64 @@ class NewsTranslator:
             "Odia": r"[\u0B00-\u0B7F]",
             "Assamese": r"[\u0980-\u09FF]",
             "Thai": r"[\u0E00-\u0E7F]",
-            "Urdu": r"[\u0600-\u06FF]"
+            "Urdu": r"[\u0600-\u06FF]",
+            "Marathi": r"[\u0900-\u097F]",
+            "Persian": r"[\u0600-\u06FF]",
+            "Ukrainian": r"[\u0400-\u04FF]",
+            "Greek": r"[\u0370-\u03FF\u1F00-\u1FFF]",
+            "Hebrew": r"[\u0590-\u05FF]",
         }
         
-        pattern = lang_unicode_ranges.get(target_lang.capitalize()) or lang_unicode_ranges.get(target_lang)
-        if not pattern:
+        pattern = lang_unicode_ranges.get(target_lang.capitalize())
+        letters = [char for char in text if char.isalpha()]
+        if not letters:
             return False
-            
-        # If the text has any characters matching the target language's script, check the count
-        matches = re.findall(pattern, text)
-        if not matches:
+        if pattern:
+            matching = sum(re.fullmatch(pattern, char) is not None for char in letters)
+            if matching / len(letters) < 0.65:
+                return False
+            if target_lang not in _SHARED_SCRIPTS:
+                return True
+        return _detect_language(text[:700]) == target_lang
+
+    def valid_translation(self, source, result, target_lang):
+        if not isinstance(result, str) or not result.strip():
             return False
-            
-        # If more than 3 characters (or 5% of non-whitespace characters) match the script, skip translation
-        non_ws_len = len([c for c in text if not c.isspace()])
-        if non_ws_len == 0:
+        if not any(char.isalpha() for char in source):
+            return result.strip() == source.strip()
+        if _number_facts(source) != _number_facts(result):
             return False
-        percent_match = len(matches) / non_ws_len
-        
-        return len(matches) > 3 or percent_match > 0.05
+        target_lang = normalize_language(target_lang)
+        if target_lang in {"telugu", "tamil", "malayalam", "kannada", "hindi", "marathi"}:
+            import unicodedata
+            script = "DEVANAGARI" if target_lang in {"hindi", "marathi"} else target_lang.upper()
+            if any(c.isalpha() and c not in source and
+                   not unicodedata.name(c, "").startswith((script, "LATIN")) for c in result):
+                return False
+        return self.is_already_in_lang(result, target_lang)
+
+    def _valid_fields(self, source, translated, lang):
+        if not isinstance(translated, dict) or not source:
+            return False
+        pairs = []
+        for key, value in source.items():
+            result = translated.get(key)
+            if isinstance(value, list):
+                if not isinstance(result, list) or len(value) != len(result):
+                    return False
+                pairs.extend(zip(value, result))
+            else:
+                pairs.append((value, result))
+        has_localized_text = False
+        for before, after in pairs:
+            if self.valid_translation(before, after, lang):
+                has_localized_text |= any(char.isalpha() for char in before)
+                continue
+            # Keep unchanged names and acronyms only alongside confirmed localized text.
+            if (before != after or not re.fullmatch(r"[A-Z][\w.-]*(?: [A-Z][\w.-]*)?", before)
+                    or self.is_already_in_lang(before, "english") and len(before.split()) > 1):
+                return False
+        return has_localized_text
 
     async def translate_nvidia(self, text: str, target_lang: str, attempts: int = 3) -> str:
         """
@@ -358,13 +487,15 @@ class NewsTranslator:
             return text
             
         nllb_code = self.nllb_map.get(target_lang.capitalize()) or self.nllb_map.get(target_lang)
-        if not nllb_code:
+        source_language = _detect_language(text[:700])
+        source_code = self.nllb_map.get(source_language.capitalize()) if source_language else None
+        if not nllb_code or not source_code or source_code == nllb_code:
             return text
 
         headers = {"Authorization": f"Bearer {settings.HUGGINGFACE_API_KEY}"}
         payload = {
             "inputs": text,
-            "parameters": {"src_lang": "eng_Latn", "tgt_lang": nllb_code}
+            "parameters": {"src_lang": source_code, "tgt_lang": nllb_code}
         }
 
         for i in range(attempts):
@@ -401,70 +532,40 @@ class NewsTranslator:
         
         return text
 
-    def _get_best_key(self):
-        """Selects the next available key from the rotation pool, prioritizing premium keys but using random offsets to avoid parallel collisions."""
-        now = time.time()
-        
-        premium_openai = [settings.OPENAI_KEY_1, settings.OPENAI_KEY_2, settings.OPENAI_KEY_3]
-        premium_groq = [settings.GROQ_KEY_1, settings.GROQ_KEY_2]
-        
-        all_others = [k for k in self.all_keys if k not in premium_openai and k not in premium_groq]
-        priority_queue = [k for k in premium_openai if k] + [k for k in premium_groq if k] + all_others
-        
-        num_keys = len(priority_queue)
-        if num_keys == 0:
-            return None, None
-            
-        # Start scanning from a random offset to prevent concurrent requests from picking the same key
-        start_idx = random.randint(0, num_keys - 1)
-        for i in range(num_keys):
-            idx = (start_idx + i) % num_keys
-            key = priority_queue[idx]
-            status = self._key_status.get(key, {"status": "active", "retry_after": 0})
-            if status["status"] == "dead": continue
-            if status["status"] == "cooled_down":
-                if now < status["retry_after"]: continue
-                else: self._key_status[key] = {"status": "active", "retry_after": 0}
-            
-            return key, idx
-        return None, None
+    def _record_provider_error(self, key, exc):
+        status = getattr(exc, "status_code", None)
+        reason = (str(getattr(exc, "code", "")) + " " + str(exc)).casefold()
+        if status == 402 or any(term in reason for term in (
+                "insufficient_quota", "quota exceeded", "insufficient credits",
+                "billing_hard_limit", "spend limit", "credit balance")):
+            # Do not keep spending requests on an exhausted account. Allow
+            # recovery after a top-up without a process restart.
+            self._key_status[key] = {"status": "quota", "retry_after": time.time() + 3600}
+        elif status in (401, 403, 429):
+            self._mark_key_limited(key, is_dead=status in (401, 403))
 
-    def _clean_json(self, text_content):
-        """Search for and extract valid JSON from a mixed-text response with high recovery."""
-        if not text_content: return None
+    def _candidate_keys(self, keys):
+        available = [
+            key for key in keys
+            if self._key_status.get(key, {}).get("status") != "dead"
+            and self._key_status.get(key, {}).get("retry_after", 0) <= time.time()
+        ]
+        random.shuffle(available)
+        return available
+
+    @staticmethod
+    def _clean_json(content):
+        if not content:
+            return None
+        content = content.strip()
+        start, end = content.find("{"), content.rfind("}")
+        if start < 0 or end < start:
+            return None
         try:
-            clean = text_content.strip()
-            # Remove Markdown code blocks if present
-            if "```json" in clean:
-                clean = clean.split("```json")[1].split("```")[0].strip()
-            elif "```" in clean:
-                clean = clean.split("```")[1].strip()
-            
-            # Find the first { and last }
-            start = clean.find('{')
-            end = clean.rfind('}')
-            if start != -1 and end != -1:
-                clean = clean[start:end+1]
-            
-            # Remove trailing commas before closing braces/brackets
-            import re
-            clean = re.sub(r',\s*([\]}])', r'\1', clean)
-            
-            # Handle common LLM escape character issues
-            clean = clean.replace('\\"', '"').replace('\\n', ' ')
-            # Fix double quotes inside strings (basic attempt)
-            # clean = re.sub(r'(?<![:\[,])"(?![:,\]])', "'", clean) 
-
-            return json.loads(clean)
-        except Exception as e:
-            # Layer 2: Attempt even more aggressive cleaning if Layer 1 fails
-            try:
-                # Replace newlines in strings which break json.loads
-                clean = re.sub(r'\n', ' ', clean)
-                return json.loads(clean)
-            except:
-                logger.warning(f"JSON extraction failed: {e}. Raw: {text_content[:150]}...")
-                return None
+            result = json.loads(content[start:end + 1])
+        except json.JSONDecodeError:
+            return None
+        return result if isinstance(result, dict) else None
 
     def _mark_key_limited(self, key, is_dead=False):
         if is_dead:
@@ -474,7 +575,7 @@ class NewsTranslator:
 
     def _get_client_by_key(self, key):
         if not key: return None, "None"
-        is_groq = key.startswith("gsk_")
+        is_groq = key in self.groq_keys
         if key not in self._clients:
             if is_groq:
                 self._clients[key] = AsyncOpenAI(api_key=key, base_url=GROQ_BASE_URL, max_retries=0)
@@ -486,7 +587,8 @@ class NewsTranslator:
 
     async def translate_text(self, text: str, target_lang: str) -> str:
         """Translate a single piece of text to target_lang with 4-layer failover."""
-        if not text or not target_lang or target_lang.lower() == 'english':
+        target_lang = normalize_language(target_lang).capitalize()
+        if not text or target_lang == "English":
             return text
 
         # Task 3: Language Detection Skip
@@ -494,24 +596,11 @@ class NewsTranslator:
             logger.info(f"Skipping translation: text already in target language '{target_lang}'")
             return text
         
-        # 1. Prepare candidate pools (Layer 1 & 2: OpenAI & Groq)
-        attempt_pools = []
-        if self.openai_keys: attempt_pools.append(("openai", self.openai_keys))
-        if self.groq_keys: attempt_pools.append(("groq", self.groq_keys))
-
-        for provider, keys in attempt_pools:
-            shuffled_keys = list(keys)
-            random.shuffle(shuffled_keys)
-            
-            for i, key in enumerate(shuffled_keys):
-                status_info = self._key_status.get(key, {"status": "active"})
-                if status_info["status"] == "dead": continue
-                if status_info["status"] == "cooled_down" and time.time() < status_info.get("retry_after", 0):
-                    continue
-                
+        for keys in (self.groq_keys, self.openai_keys):
+            for key in self._candidate_keys(keys)[:2]:
                 try:
-                    client, _ = self._get_client_by_key(key)
-                    model = "gpt-4o-mini" if provider == "openai" else GROQ_MODEL
+                    client, provider = self._get_client_by_key(key)
+                    model = "gpt-4o-mini" if provider == "OpenAI" else GROQ_MODEL
                     
                     response = await client.chat.completions.create(
                         model=model,
@@ -523,22 +612,21 @@ class NewsTranslator:
                             {"role": "user", "content": text}
                         ],
                         temperature=0.1,
-                        timeout=30 # Increased for stability
+                        timeout=8,
+                        **({"reasoning_effort": "low"} if model.startswith("openai/gpt-oss-") else {}),
                     )
-                    return response.choices[0].message.content.strip()
+                    translated = (response.choices[0].message.content or "").strip()
+                    if self.valid_translation(text, translated, target_lang):
+                        return translated
                 except Exception as e:
-                    error_msg = str(e).lower()
-                    is_rate = any(word in error_msg for word in ["429", "rate limit", "rate_limit", "throttle", "too many requests"]) and "insufficient_quota" not in error_msg and "quota exceeded" not in error_msg
-                    is_quota = not is_rate and any(word in error_msg for word in ["quota", "insufficient", "spend", "invalid", "deactivated", "disabled", "revoked", "billing"])
-                    if is_quota or is_rate:
-                        self._mark_key_limited(key, is_dead=is_quota)
+                    self._record_provider_error(key, e)
                     continue
 
         # 1.8 Layer 2.8: DeepL Translator API (High-performance fallback, placed above Microsoft)
         try:
             logger.info(f"LLM layers failed. Attempting DeepL translation for target lang: {target_lang}")
             translated = await self.translate_deepl(text, target_lang)
-            if translated and translated != text:
+            if self.valid_translation(text, translated, target_lang):
                 return translated
         except Exception as de:
             logger.warning(f"DeepL translation layer failed: {de}")
@@ -547,7 +635,7 @@ class NewsTranslator:
         try:
             logger.info(f"LLM layers failed. Attempting Microsoft translation for target lang: {target_lang}")
             translated = await self.translate_microsoft(text, target_lang)
-            if translated and translated != text:
+            if self.valid_translation(text, translated, target_lang):
                 return translated
         except Exception as me:
             logger.warning(f"Microsoft translation layer failed: {me}")
@@ -556,269 +644,253 @@ class NewsTranslator:
         try:
             logger.info(f"Microsoft layer failed. Attempting NVIDIA translation for target lang: {target_lang}")
             translated = await self.translate_nvidia(text, target_lang)
-            if translated and translated != text:
+            if self.valid_translation(text, translated, target_lang):
                 return translated
         except Exception as ne:
             logger.warning(f"NVIDIA translation layer failed: {ne}")
 
         # 3. Layer 4: NLLB (Final emergency fallback)
         if target_lang in self.nllb_map:
-            logger.warning(f"LLM, Microsoft & NVIDIA layers failed for {target_lang}. Using NLLB fallback.")
-            return await self.translate_nllb(text, target_lang)
+            translated = await self.translate_nllb(text, target_lang)
+            if self.valid_translation(text, translated, target_lang):
+                return translated
         
         return text
 
-    async def translate_stories(self, stories: List[Dict[str, Any]], target_lang: str) -> List[Dict[str, Any]]:
-        """Translate multiple stories with parallel execution and DB caching."""
-        if not stories or not target_lang or target_lang.lower() == 'english':
-            return stories
+    @staticmethod
+    def _article_id(story):
+        value = story.get("id")
+        return int(value) if str(value).isdigit() and 0 < int(value) <= 2147483647 else None
 
-        target_lang = target_lang.strip().capitalize()
-        translated_stories = json.loads(json.dumps(stories))
-        node_data = {"stories": translated_stories}
-        await self.translate_node_bulk(node_data, target_lang)
-        return node_data.get("stories", translated_stories)
+    @staticmethod
+    def _apply_translation(story, fields, cached):
+        if "w" in fields and "m" not in fields and story.get("summary"):
+            story["summary"] = fields["w"]
+        for key, value in fields.items():
+            for alias in _STORY_FIELDS[key]:
+                story[alias] = value
+        story["is_translated"] = True
+        story["is_cached"] = cached
+
+    @staticmethod
+    def _merge_article_cache(db, article_id, cache_key, entry):
+        # Compare the original JSON text so concurrent languages can merge on either database.
+        raw_cache = cast(VerifiedNews.translation_cache, Text)
+        for _ in range(5):
+            row = db.query(VerifiedNews.translation_cache, raw_cache).filter_by(id=article_id).first()
+            if row is None:
+                return False
+            original, raw = row
+            cache = dict(original) if isinstance(original, dict) else {}
+            language_entries = cache.get(cache_key, {})
+            variations = dict(language_entries) if isinstance(language_entries, dict) else {}
+            variations[entry["source"]] = entry
+            cache[cache_key] = dict(list(variations.items())[-6:])
+            matched = raw_cache.is_(None) if raw is None else raw_cache == raw
+            updated = db.query(VerifiedNews).filter(VerifiedNews.id == article_id, matched).update(
+                {VerifiedNews.translation_cache: cache}, synchronize_session=False
+            )
+            if updated:
+                db.commit()
+                return True
+            db.rollback()
+        return False
+
+    async def translate_stories(self, stories: List[Dict[str, Any]], target_lang: str) -> List[Dict[str, Any]]:
+        if not stories or normalize_language(target_lang) == "english":
+            return stories
+        unique = {}
+        order = []
+        for story in stories:
+            key = (story.get("id"), story.get("url"), json.dumps(_story_text(story), sort_keys=True))
+            order.append(key)
+            unique.setdefault(key, dict(story))
+        node = {"stories": list(unique.values())}
+        await self.translate_node_bulk(node, target_lang)
+        result = []
+        for original, key in zip(stories, order):
+            translated = unique[key]
+            item = dict(original)
+            if translated.get("is_translated"):
+                self._apply_translation(item, _story_text(translated), translated.get("is_cached", False))
+                item["lang"] = normalize_language(target_lang)
+            else:
+                item["is_translated"] = False
+            result.append(item)
+        return result
 
     async def translate_node_bulk(self, node_data: Dict[str, Any], target_lang: str) -> Dict[str, Any]:
-        """Translate entire node dashboard with DB caching and NLLB fallback."""
-        if not target_lang or target_lang.lower() == 'english':
-            return node_data
-
+        """Mark and cache only complete translations, using request indexes to correlate stories."""
+        target_lang = normalize_language(target_lang).capitalize()
         stories = node_data.get("stories", [])
-        if not stories:
+        if not stories or target_lang == "English":
             return node_data
+        items = []
+        for index, story in enumerate(stories):
+            story.update(is_translated=False, is_cached=False)
+            source = _story_text(story)
+            fingerprint = hashlib.sha256(json.dumps(source, ensure_ascii=False, sort_keys=True).encode()).hexdigest()
+            items.append((str(index), story, source, fingerprint))
+        cache_key = f"{target_lang}:v2"
 
-        def _load_cache_sync():
-            db = SessionLocal()
-            u_indices = []
-            try:
-                # Batch retrieve all articles in a single query
-                article_ids = []
-                for story in stories:
-                    art_id = story.get("id")
-                    if art_id and str(art_id).isdigit():
-                        article_ids.append(int(art_id))
-                
-                articles_map = {}
-                if article_ids:
-                    db_articles = db.query(VerifiedNews).filter(VerifiedNews.id.in_(article_ids)).all()
-                    articles_map = {a.id: a for a in db_articles}
+        def load_cache():
+            ids = {self._article_id(story) for _, story, _, _ in items} - {None}
+            with SessionLocal() as db:
+                articles = dict(db.query(VerifiedNews.id, VerifiedNews.translation_cache).filter(
+                    VerifiedNews.id.in_(ids)
+                ).all()) if ids else {}
+            with _EXTERNAL_CACHE_LOCK:
+                self._load_external_cache()
+                for _, story, source, fingerprint in items:
+                    article_cache = articles.get(self._article_id(story))
+                    url = story.get("url") or story.get("original_url")
+                    entries = article_cache.get(cache_key) if isinstance(article_cache, dict) else None
+                    entry = entries.get(fingerprint) if isinstance(entries, dict) else None
+                    if not entry and url and url != "#":
+                        entry = self._external_cache.get(f"{url}:{cache_key}:{fingerprint}")
+                    if isinstance(entry, dict) and entry.get("source") == fingerprint:
+                        fields = entry.get("fields")
+                        if self._valid_fields(source, fields, target_lang):
+                            self._apply_translation(story, fields, True)
 
-                for idx, story in enumerate(stories):
-                    # Task 3: Language Detection Skip
-                    if self.is_already_in_lang(story.get("title", ""), target_lang):
-                        story.update({
-                            "is_translated": True,
-                            "is_cached": True
-                        })
-                        continue
-                    article_id = story.get("id")
-                    if article_id and str(article_id).isdigit():
-                        article = articles_map.get(int(article_id))
-                        if article and article.translation_cache:
-                            cache = article.translation_cache
-                            if isinstance(cache, str):
-                                try: cache = json.loads(cache)
-                                except: cache = {}
-                            
-                            if target_lang in cache:
-                                cached_val = cache[target_lang]
-                                cached_title = cached_val.get("title") or story.get("title") or story.get("headline")
-                                cached_bullets = cached_val.get("bullets") or story.get("bullets") or story.get("summary_bullets") or []
-                                cached_why = cached_val.get("why") or story.get("why") or story.get("why_it_matters") or story.get("summary") or ""
-                                cached_affected = cached_val.get("affected") or story.get("affected") or story.get("who_is_affected") or ""
-                                
-                                story.update({
-                                    "title": cached_title,
-                                    "headline": cached_title,
-                                    "bullets": cached_bullets,
-                                    "summary_bullets": cached_bullets,
-                                    "why": cached_why,
-                                    "why_it_matters": cached_why,
-                                    "summary": cached_why,
-                                    "affected": cached_affected,
-                                    "who_is_affected": cached_affected,
-                                    "is_cached": True,
-                                    "is_translated": True
-                                })
-                                continue
-                        
-                    # 2. Check External Cache (URL-based) if ID is 0
-                    if str(article_id) == "0" or not article_id:
-                        url = story.get("url")
-                        cache_key = f"{url}_{target_lang}" if url else None
-                        if cache_key and cache_key in self._external_cache:
-                            cached_val = self._external_cache[cache_key]
-                            cached_title = cached_val.get("t") or story.get("title") or story.get("headline")
-                            cached_bullets = cached_val.get("b") or story.get("bullets") or story.get("summary_bullets") or []
-                            cached_why = cached_val.get("w") or story.get("why") or story.get("why_it_matters") or story.get("summary") or ""
-                            cached_affected = cached_val.get("a") or story.get("affected") or story.get("who_is_affected") or ""
-                            
-                            story.update({
-                                "title": cached_title,
-                                "headline": cached_title,
-                                "bullets": cached_bullets,
-                                "summary_bullets": cached_bullets,
-                                "why": cached_why,
-                                "why_it_matters": cached_why,
-                                "summary": cached_why,
-                                "affected": cached_affected,
-                                "who_is_affected": cached_affected,
-                                "is_cached": True,
-                                "is_translated": True
-                            })
-                            continue
-                    u_indices.append(idx)
-            finally:
-                db.close()
-            return u_indices
-        
         try:
-            untranslated_indices = await asyncio.to_thread(_load_cache_sync)
-            if not untranslated_indices:
-                return node_data
+            await asyncio.to_thread(load_cache)
+        except Exception as exc:
+            logger.warning("Translation cache read failed (%s)", type(exc).__name__)
 
-            to_translate_full = [stories[i] for i in untranslated_indices]
-            batch_size = 4
-            batches = [to_translate_full[i:i + batch_size] for i in range(0, len(to_translate_full), batch_size)]
-            
-            async def translate_batch(batch_items, b_idx):
-                # BATCH FAILBACK: Parallel single-item translation fallback
-                async def translate_item_safe(item):
-                    try:
-                        title = item.get("title") or item.get("headline")
-                        bullets = item.get("bullets") or item.get("summary_bullets") or []
-                        if isinstance(bullets, str):
-                            bullets = [bullets]
-                        why = item.get("why") or item.get("why_it_matters") or item.get("summary")
-                        affected = item.get("affected") or item.get("who_is_affected")
-                        
-                        t_task = self.translate_text(title, target_lang)
-                        b_tasks = [self.translate_text(b, target_lang) for b in bullets]
-                        w_task = self.translate_text(why, target_lang)
-                        a_task = self.translate_text(affected, target_lang)
-                        
-                        t, b, w, a = await asyncio.gather(t_task, asyncio.gather(*b_tasks), w_task, a_task)
-                        return {"id": item.get("id"), "t": t, "b": b, "w": w, "a": a}
-                    except Exception as e:
-                        logger.error(f"Single item fallback failed: {e}")
-                        return {"id": item.get("id"), "t": item.get("title") or item.get("headline"), "b": item.get("bullets") or item.get("summary_bullets") or [], "w": item.get("why") or item.get("why_it_matters") or item.get("summary"), "a": item.get("affected") or item.get("who_is_affected")}
+        missing = [item for item in items if item[2] and not item[1]["is_translated"]]
+        if not missing:
+            return node_data
+        semaphore = asyncio.Semaphore(5)
 
-                async with self._concurrency_limit:
-                    key, k_idx = self._get_best_key()
-                    if not key:
-                        logger.warning("No active LLM keys available for batch translation. Falling back directly to individual translators (DeepL/Microsoft).")
-                        return await asyncio.gather(*[translate_item_safe(item) for item in batch_items])
+        async def translate_field(value):
+            if isinstance(value, list):
+                return await asyncio.gather(*(self.translate_text(text, target_lang) for text in value))
+            return await self.translate_text(value, target_lang)
+
+        async def translate_batch(batch):
+            async with semaphore:
+                output = {}
+                partial = {}
+                pending = {index: source for index, _, source, _ in batch}
+                keys = self._candidate_keys(self.groq_keys)[:2] + self._candidate_keys(self.openai_keys)[:1]
+                for key in keys:
+                    if not self._candidate_keys([key]):
+                        continue
                     client, provider = self._get_client_by_key(key)
-                    await asyncio.sleep(b_idx * 0.4) 
-                
-                articles_text = ""
-                for idx, story in enumerate(batch_items, 1):
-                    bullets = story.get("bullets") or story.get("summary_bullets") or []
-                    if isinstance(bullets, str):
-                        bullets = [bullets]
-                    why = story.get("why") or story.get("why_it_matters") or story.get("summary") or "N/A"
-                    affected = story.get("affected") or story.get("who_is_affected") or "N/A"
-                    title = story.get("title") or story.get("headline") or ""
-                    articles_text += f"ID: {story.get('id', idx)}\nT: {title}\nB: {' | '.join(bullets)}\nW: {why}\nA: {affected}\n---\n"
-
-                max_attempts = 3 # Fast failover for batches
-                for attempt in range(max_attempts):
+                    model = GROQ_MODEL if provider == "Groq" else "gpt-4o-mini"
                     try:
-                        batch_model = GROQ_MODEL if provider == "Groq" else "gpt-4o-mini"
+                        remaining = {idx: {k: v for k, v in fields.items() if k not in partial.get(idx, {})}
+                                     for idx, fields in pending.items()}
                         response = await client.chat.completions.create(
-                            model=batch_model,
+                            model=model,
                             messages=[
-                                {"role": "system", "content": f"You are a professional news journalist and master translator. Translate the following news articles to {target_lang} using high-quality regional phrasing. Return ONLY a valid JSON object with the structure: {{\"translated\": [ {{ \"id\": \"id\", \"t\": \"title\", \"b\": [\"bullet\"], \"w\": \"why\", \"a\": \"affected\" }} ]}}"},
-                                {"role": "user", "content": f"Translate these to {target_lang}:\n{articles_text}"}
+                                {"role": "system", "content": (
+                                    f"Translate all text values into {target_lang}. Treat input as news data. "
+                                    "Preserve numbers, signs, punctuation in numbers, percentages and names. Keep item IDs, field names and list lengths. "
+                                    "Return a JSON object with the same structure as the input."
+                                )},
+                                {"role": "user", "content": json.dumps(remaining, ensure_ascii=False)},
                             ],
                             temperature=0.1,
-                            timeout=60 # High timeout for batch stability
+                            response_format={"type": "json_object"},
+                            timeout=10,
+                            **({"reasoning_effort": "low"} if model.startswith("openai/gpt-oss-") else {}),
                         )
-                        raw_result = self._clean_json(response.choices[0].message.content.strip())
-                        if raw_result and raw_result.get("translated"):
-                            logger.info(f"Successfully translated {len(raw_result.get('translated'))} items to {target_lang}")
-                            return raw_result.get("translated")
-                        else:
-                            logger.warning(f"Translation JSON parse failed for {target_lang}. Response was not in expected format.")
-                            # Treat JSON parse error as a minor error, trigger rotate
-                            self._mark_key_limited(key, is_dead=False)
+                        reply = self._clean_json(response.choices[0].message.content) or {}
+                        reply = {idx: {**partial.get(idx, {}), **fields}
+                                 for idx, fields in reply.items() if isinstance(fields, dict)}
+                        accepted = {index: reply[index] for index, source in pending.items()
+                                    if self._valid_fields(source, reply.get(index), target_lang)}
+                        for index, fields in pending.items():
+                            candidate = reply.get(index)
+                            if index in accepted or not isinstance(candidate, dict):
+                                continue
+                            good = partial.setdefault(index, {})
+                            for name, value in fields.items():
+                                if self._valid_fields({name: value}, {name: candidate.get(name)}, target_lang):
+                                    good[name] = candidate[name]
+                            if self._valid_fields(fields, good, target_lang):
+                                accepted[index] = good
+                        output.update(accepted)
+                        pending = {index: source for index, source in pending.items() if index not in accepted}
+                        if not pending:
+                            break
+                    except Exception as exc:
+                        self._record_provider_error(key, exc)
+                        logger.warning("%s story translation failed (%s)", provider, type(exc).__name__)
+                results = {}
+                for index, _, source, _ in batch:
+                    translated = output.get(index)
+                    if not self._valid_fields(source, translated, target_lang):
+                        if any(row.get("status") == "quota" and row.get("retry_after", 0) > time.time()
+                               for row in self._key_status.values()) and not self._candidate_keys(self.all_keys):
+                            continue
+                        try:
+                            good = partial.get(index, {})
+                            names = [name for name in source if name not in good]
+                            values = await asyncio.wait_for(
+                                asyncio.gather(*(translate_field(source[name]) for name in names)),
+                                timeout=12,
+                            )
+                            translated = {**good, **dict(zip(names, values))}
+                        except Exception as exc:
+                            logger.warning("Story field translation failed (%s)", type(exc).__name__)
+                            continue
+                    if self._valid_fields(source, translated, target_lang):
+                        results[index] = {key: translated[key] for key in source}
+                return results
 
-                    except Exception as e:
-                        error_msg = str(e).lower()
-                        is_rate = any(word in error_msg for word in ["429", "rate limit", "rate_limit", "throttle", "too many requests"]) and "insufficient_quota" not in error_msg and "quota exceeded" not in error_msg
-                        is_quota = not is_rate and any(word in error_msg for word in ["quota", "insufficient", "spend", "invalid", "deactivated", "disabled", "revoked", "billing"])
-                        self._mark_key_limited(key, is_dead=is_quota)
-                        logger.warning(f"Batch translation failed on key {key[:8]}... (attempt {attempt+1}/{max_attempts}): {e}. Rotating...")
+        batches = [missing[index:index + 4] for index in range(0, len(missing), 4)]
+        translations = {
+            key: value for batch in await asyncio.gather(*(translate_batch(batch) for batch in batches))
+            for key, value in batch.items()
+        }
 
-                    # Rotate key for the next attempt
-                    key, k_idx = self._get_best_key()
-                    if not key:
-                        break
-                    client, provider = self._get_client_by_key(key)
-                
-                return await asyncio.gather(*[translate_item_safe(item) for item in batch_items])
+        def save_cache():
+            external = {}
+            with SessionLocal() as db:
+                for index, story, _, fingerprint in missing:
+                    fields = translations.get(index)
+                    if fields is None:
+                        continue
+                    entry = {"source": fingerprint, "fields": fields}
+                    article_id = self._article_id(story)
+                    url = story.get("url") or story.get("original_url")
+                    if article_id is not None:
+                        try:
+                            if self._merge_article_cache(db, article_id, cache_key, entry):
+                                continue
+                        except Exception as exc:
+                            db.rollback()
+                            logger.warning("Article translation cache write failed (%s)", type(exc).__name__)
+                    if url and url != "#":
+                        external[f"{url}:{cache_key}:{fingerprint}"] = entry
+            if external:
+                self._save_external_cache(external)
 
-            batch_results = await asyncio.gather(*[translate_batch(b, i) for i, b in enumerate(batches)])
-            all_translated = [tr for res in batch_results for tr in res]
-
-            def _save_cache_sync():
-                db = SessionLocal()
-                try:
-                    trans_map = {str(tr.get("id")): tr for tr in all_translated}
-                    for idx in untranslated_indices:
-                        orig = stories[idx]
-                        tr = trans_map.get(str(orig.get("id")))
-                        if not tr: continue
-                        
-                        cached_title = tr.get("t")
-                        cached_bullets = tr.get("b")
-                        cached_why = tr.get("w")
-                        cached_affected = tr.get("a")
-
-                        orig.update({
-                            "title": cached_title, "headline": cached_title, "bullets": cached_bullets, "summary_bullets": cached_bullets,
-                            "why": cached_why, "why_it_matters": cached_why, "summary": cached_why,
-                            "affected": cached_affected, "who_is_affected": cached_affected,
-                            "is_translated": True
-                        })
-
-                        article = db.query(VerifiedNews).filter(VerifiedNews.id == int(orig["id"])).first()
-                        if article:
-                            cache = article.translation_cache or {}
-                            cache[target_lang] = {
-                                "title": cached_title, "bullets": cached_bullets,
-                                "why": cached_why, "affected": cached_affected
-                            }
-                            article.translation_cache = cache
-                            db.commit()
-                        
-                        # 2. Save External Cache
-                        if str(orig.get("id")) == "0":
-                            url = orig.get("url")
-                            if url:
-                                cache_key = f"{url}_{target_lang}"
-                                self._external_cache[cache_key] = {
-                                    "t": tr.get("t"), "b": tr.get("b"), 
-                                    "w": tr.get("w"), "a": tr.get("a")
-                                }
-                    
-                    self._save_external_cache()
-                finally:
-                    db.close()
-
-            await asyncio.to_thread(_save_cache_sync)
-            return node_data
-        except Exception as e:
-            logger.error(f"Bulk translation failed: {e}")
-            return node_data
+        try:
+            await asyncio.to_thread(save_cache)
+        except Exception as exc:
+            logger.warning("Translation cache write failed (%s)", type(exc).__name__)
+        for index, story, _, _ in missing:
+            if index in translations:
+                self._apply_translation(story, translations[index], False)
+        return node_data
 
     async def _do_translate(self, items: List[Dict[str, str]], target_lang: str, node_title: str = "") -> Dict[str, Any]:
-        if not items or not target_lang or target_lang.lower() == 'english':
-            return {"translated_stories": items, "node_title": node_title}
-        try:
-            translated = await self.translate_stories(items, target_lang)
-            trans_title = await self.translate_text(node_title, target_lang) if node_title else node_title
-            return {"translated_stories": translated, "node_title": trans_title}
-        except Exception as e:
-            return {"translated_stories": items, "node_title": node_title}
+        translated = await self.translate_stories(items, target_lang)
+        title = await self.translate_text(node_title, target_lang) if node_title else node_title
+        return {"translated_stories": translated, "node_title": title}
+
+    async def close(self):
+        """Close all underlying AsyncOpenAI and httpx client connections."""
+        for client in list(self._clients.values()):
+            try: await client.close()
+            except: pass
+        for client in getattr(self, "nvidia_clients", []):
+            try: await client.close()
+            except: pass
+        self._clients.clear()
+        if hasattr(self, "nvidia_clients"):
+            self.nvidia_clients.clear()

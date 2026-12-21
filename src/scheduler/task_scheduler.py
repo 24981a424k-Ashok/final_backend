@@ -3,6 +3,7 @@ import random
 import json
 import asyncio
 import time
+from threading import Lock
 from datetime import datetime, timedelta
 from typing import List, Dict, Any
 from apscheduler.schedulers.background import BackgroundScheduler
@@ -11,7 +12,7 @@ from sqlalchemy.orm import Session
 from loguru import logger
 
 from src.config.settings import SCHEDULE_TIME
-from src.database.models import SessionLocal, RawNews, VerifiedNews
+from src.database.models import SessionLocal, RawNews, SystemConfig, VerifiedNews, engine
 from src.collectors.news_api import NewsCollector
 from src.collectors.twitter_collector import TwitterCollector
 from src.verification.verifier import VerificationEngine
@@ -19,23 +20,60 @@ from src.collectors.social_media_collector import SocialMediaCollector
 from src.utils.translator import NewsTranslator
 from src.analysis.llm_analyzer import LLMAnalyzer
 from src.digest.generator import DigestGenerator
-from src.delivery.notifications import NotificationManager
+from src.delivery.notifications import NotificationManager, push_allowed, push_kind
+from src.delivery.notification_destinations import notification_phone
+from src.delivery.notifications import active_push_tokens, push_users
 from src.delivery.sms_notifier import SmsNotifier
 from src.config.firebase_config import initialize_firebase
 
-async def run_news_cycle():
-    logger.info("Starting Daily News Cycle...")
-    
-    # Update global monitor in main.py if possible
-    try:
-        import main
-        main.LAST_CYCLE_RUN = datetime.utcnow().isoformat()
-    except:
-        pass
+_cycle_lock = Lock()
+_CYCLE_ADVISORY_LOCK = 178640421
 
-    initialize_firebase()
-    
+
+def _set_cycle_status(**details):
+    with SessionLocal() as db:
+        for key, value in details.items():
+            entry = db.query(SystemConfig).filter_by(config_key=key).first()
+            if entry is None:
+                entry = SystemConfig(config_key=key)
+                db.add(entry)
+            entry.config_value = value
+        db.commit()
+
+
+async def run_news_cycle():
+    """Use the same lock for scheduled, startup, and manual ingestion."""
+    if not _cycle_lock.acquire(blocking=False):
+        logger.info("News cycle already running, skipping overlap")
+        return False
+    connection = None
+    locked = False
     try:
+        if engine.dialect.name == "postgresql":
+            connection = engine.connect()
+            locked = connection.execute(text("SELECT pg_try_advisory_xact_lock(:key)"),
+                                        {"key": _CYCLE_ADVISORY_LOCK}).scalar()
+            if not locked:
+                return False
+        _set_cycle_status(last_news_cycle_attempt=datetime.utcnow().isoformat(),
+                          last_news_cycle_status="running")
+        return await _run_news_cycle()
+    except Exception:
+        logger.exception("News cycle failed before completion")
+        return False
+    finally:
+        try:
+            if connection is not None:
+                # Closing rolls back the lock transaction, including through transaction pooling.
+                connection.close()
+        finally:
+            _cycle_lock.release()
+
+
+async def _run_news_cycle():
+    logger.info("Starting news cycle")
+    try:
+        initialize_firebase()
         # 1. Collect
         logger.info("Step 1: Parallel Collection")
         
@@ -45,16 +83,18 @@ async def run_news_cycle():
                 return await asyncio.to_thread(collector.fetch_recent_news)
             except Exception as e:
                 logger.error(f"NewsAPI Collector failed: {e}")
-                return 0
+                return None
 
         async def fetch_rss():
             try:
                 from src.collectors.rss_collector import RSSCollector
                 collector = RSSCollector()
-                return await asyncio.to_thread(collector.fetch_recent_news)
+                count = await asyncio.to_thread(collector.fetch_recent_news)
+                _set_cycle_status(last_rss_coverage=json.dumps(collector.coverage))
+                return count, collector.last_fetch_status
             except Exception as e:
                 logger.error(f"RSS Collector failed: {e}")
-                return 0
+                return None
 
         async def fetch_twitter():
             try:
@@ -62,7 +102,7 @@ async def run_news_cycle():
                 return await asyncio.to_thread(collector.fetch_top_updates)
             except Exception as e:
                 logger.error(f"Twitter Collector failed: {e}")
-                return 0
+                return None
 
         async def fetch_trending():
             try:
@@ -70,16 +110,17 @@ async def run_news_cycle():
                 return await asyncio.to_thread(collector.fetch_trending_india)
             except Exception as e:
                 logger.error(f"Social Media Collector failed: {e}")
-                return 0
+                return None
 
         async def fetch_gnews():
             try:
                 from src.collectors.gnews_collector import GNewsCollector
                 collector = GNewsCollector()
-                return await asyncio.to_thread(collector.fetch_country_news)
+                count = await asyncio.to_thread(collector.fetch_country_news)
+                return count, collector.last_fetch_status
             except Exception as e:
                 logger.error(f"GNews Collector failed: {e}")
-                return 0
+                return None
 
         async def fetch_ai_tech():
             """Collect AI Briefs — AI news, research papers, company blogs (every 15 min)."""
@@ -89,7 +130,16 @@ async def run_news_cycle():
                 return await asyncio.to_thread(collector.fetch_and_save)
             except Exception as e:
                 logger.error(f"AI Tech Collector failed: {e}")
-                return 0
+                return None
+
+        async def fetch_yahoo_finance():
+            try:
+                from src.collectors.yahoo_finance_collector import YahooFinanceCollector
+                collector = YahooFinanceCollector()
+                return await asyncio.to_thread(collector.fetch_recent_news)
+            except Exception as e:
+                logger.error(f"Yahoo Finance Collector failed: {e}")
+                return None
 
         # Run all collectors in parallel
         results = await asyncio.gather(
@@ -98,37 +148,39 @@ async def run_news_cycle():
             fetch_twitter(),
             fetch_trending(),
             fetch_gnews(),
-            fetch_ai_tech()
+            fetch_ai_tech(),
+            fetch_yahoo_finance()
         )
         
-        api_count, rss_count, twitter_result, trending_result, gnews_count, ai_tech_count = results
+        names = ("news_api", "rss", "twitter", "trending", "gnews", "ai_tech", "yahoo_finance")
+        collection = {name: result[1] if isinstance(result, tuple) else
+                      ("failed" if result is None else "completed") for name, result in zip(names, results)}
+        _set_cycle_status(last_news_cycle_collection=json.dumps(collection))
+        counts = [result[0] if isinstance(result, tuple) else result for result in results]
+        api_count, rss_count, twitter_result, trending_result, gnews_count, ai_tech_count, yahoo_count = counts
         
         # Safe count extraction
         t_count = twitter_result.get('new', 0) if isinstance(twitter_result, dict) else (twitter_result or 0)
         s_count = trending_result.get('new', 0) if isinstance(trending_result, dict) else (trending_result or 0)
         ai_t_count = ai_tech_count if isinstance(ai_tech_count, int) else 0
+        y_count = yahoo_count if isinstance(yahoo_count, int) else 0
         
-        total_count = api_count + rss_count + t_count + s_count + gnews_count + ai_t_count
-        logger.info(f"✅ Collection complete. Total new articles: {total_count} (AI Briefs: {ai_t_count})")
+        total_count = (api_count or 0) + (rss_count or 0) + t_count + s_count + (gnews_count or 0) + ai_t_count + y_count
+        logger.info(f"✅ Collection complete. Total new articles: {total_count} (AI Briefs: {ai_t_count}, Yahoo: {y_count})")
         
         # 2. Verify
         logger.info("Step 2: Verification")
         with SessionLocal() as db:
             if total_count == 0 and db.query(RawNews).count() == 0:
                 logger.warning("No news collected and DB is empty. Aborting cycle.")
-                return
+                _set_cycle_status(last_news_cycle_status="no_articles")
+                return False
 
             verifier = VerificationEngine()
             unprocessed = db.query(RawNews).filter(RawNews.processed == False).all()
             verified_count = verifier.verify_batch(db, [n.id for n in unprocessed])
             logger.info(f"Verified {verified_count} articles.")
 
-        # 3. Instant Dashboard Refresh
-        logger.info("Step 3: Instant Dashboard Refresh...")
-        with SessionLocal() as db:
-            generator = DigestGenerator()
-            await generator.create_daily_digest(db)
-        
         # 4. Analyze (Deep Intelligence)
         logger.info("Step 4: AI Analysis")
         with SessionLocal() as db:
@@ -164,6 +216,9 @@ async def run_news_cycle():
                 
                 def apply_analysis_to_news(news, result):
                     news.analysis = result
+                    headline = result.get("headline")
+                    if isinstance(headline, str) and headline.strip() and not (news.title or "").isascii():
+                        news.title = headline.strip()
                     news.summary_bullets = result.get("summary_bullets", [])
                     news.why_it_matters = str(result.get("why_it_matters", ""))
                     who = result.get("who_is_affected", "")
@@ -174,12 +229,18 @@ async def run_news_cycle():
                     news.sentiment = str(result.get("sentiment", "Neutral"))
                     news.impact_tags = result.get("impact_tags", [])
                     news.bias_rating = str(result.get("bias_rating", "Neutral"))
-                    news.impact_score = int(result.get("impact_score", 5))
+                    try:
+                        news.impact_score = max(1, min(10, int(result.get("impact_score", 5))))
+                    except (TypeError, ValueError):
+                        news.impact_score = 1
                     
                     if result.get("category") == "Sports" or news.category == "Sports":
                         is_major_event = any(k in (news.title or "").lower() for k in ["olympic", "fifa", "world cup", "championship", "final"])
                         if not is_major_event and news.impact_score > 6: news.impact_score = 6
-                    news.country = result.get("country") or result.get("primary_geography") or (news.raw_news.country if news.raw_news else None)
+                    from src.config.countries import normalize_country
+                    reported = result.get("country") or result.get("primary_geography")
+                    code = normalize_country(reported)[3] if isinstance(reported, str) else None
+                    news.country = code if code and code != "global" else news.raw_news.country if news.raw_news else None
                     news.category = result.get("category", "General")
 
                 if sports_articles:
@@ -205,31 +266,40 @@ async def run_news_cycle():
             """), {"cutoff": datetime.utcnow() - timedelta(days=2)})
             db.commit()
 
-        # 5. Final Digest Update
-        logger.info("Step 5: Updating Intelligence Dashboard...")
+        # Publish once, after analysis. Earlier readers continue using the previous digest.
+        from src.delivery.web_dashboard import cleanup_expired_manual_articles
         with SessionLocal() as db:
-            await generator.create_daily_digest(db)
+            await cleanup_expired_manual_articles(db)
+            digest = await DigestGenerator().create_daily_digest(db)
+        from src.config.countries import country_coverage
+        _set_cycle_status(last_home_coverage=json.dumps(digest.get("coverage") or country_coverage([])))
+        if not digest.get("top_stories"):
+            _set_cycle_status(last_news_cycle_status="no_digest")
+            return False
+
+        translated = await pre_translate_top_stories()
 
         # 6. Deliver
         logger.info("Step 6: Delivering Intelligence Notifications")
         with SessionLocal() as db:
             newly_analyzed = db.query(VerifiedNews).filter(
-                VerifiedNews.impact_score >= 9,
+                VerifiedNews.impact_score >= 9, VerifiedNews.archived_at.is_(None), VerifiedNews.is_fake.is_not(True),
                 VerifiedNews.created_at >= (datetime.utcnow() - timedelta(minutes=60))
             ).all()
             
-            # Broadcast SMS notifications
-            for item in newly_analyzed:
-                await SmsNotifier.broadcast_breaking_news(db, item)
-                
+            # Prefer topic-specific alerts, then push, then SMS for unsent stories.
+            await check_topic_tracking(db)
+
             # Broadcast FCM push notifications for hot articles
             if newly_analyzed:
                 from src.database.models import TrackNotification, User
-                users = db.query(User).filter(User.push_token != None).all()
+                users = push_users(db).all()
                 if users:
                     for item in newly_analyzed:
-                        tokens_to_notify = []
+                        tokens_to_notify = {}
                         for user in users:
+                            if not push_allowed(db, user, item.category, push_kind(item.category, item.sub_category)):
+                                continue
                             # Avoid duplicate notification
                             already_notified = db.query(TrackNotification).filter(
                                 TrackNotification.user_id == user.id,
@@ -243,38 +313,36 @@ async def run_news_cycle():
                                     TrackNotification.notified_at >= today_start
                                 ).count()
                                 if sent_today < 5:
-                                    tokens_to_notify.append(user.push_token)
-                                    # Record notification history
-                                    db.add(TrackNotification(user_id=user.id, news_id=item.id))
+                                    tokens_to_notify.update({token: user.id for token in active_push_tokens(db, user)})
                                 else:
                                     logger.info(f"Notification limit reached for User {user.id} ({sent_today} sent today). Skipping.")
                         
                         if tokens_to_notify:
-                            article_url = f"https://ai-news.uniintel.com/article/{item.id}"
-                            NotificationManager.send_push_notification(
-                                tokens=tokens_to_notify,
+                            accepted = await asyncio.to_thread(
+                                NotificationManager.send_push_notification,
+                                tokens=list(tokens_to_notify),
                                 title=f"🔥 Hot Article (Impact {item.impact_score}/10)",
                                 body=item.title,
-                                data={"url": article_url, "news_id": str(item.id), "type": "hot_article"}
+                                data={"news_id": str(item.id), "articleId": str(item.id), "type": "hot_article"}
                             )
+                            successful = {tokens_to_notify[token] for token in accepted}
+                            db.add_all(TrackNotification(user_id=uid, news_id=item.id) for uid in successful)
+                            db.flush()
                     db.commit()
 
-            await check_topic_tracking(db)
+            for item in newly_analyzed:
+                await SmsNotifier.broadcast_breaking_news(db, item)
 
-        # Update last run time on success
-        with SessionLocal() as db:
-            from src.database.models import SystemConfig
-            entry = db.query(SystemConfig).filter(SystemConfig.config_key == "last_news_cycle_run").first()
-            if not entry:
-                entry = SystemConfig(config_key="last_news_cycle_run")
-                db.add(entry)
-            entry.config_value = datetime.utcnow().isoformat()
-            db.commit()
-            logger.info(f"Last successful run time updated: {entry.config_value}")
+        if not translated:
+            _set_cycle_status(last_news_cycle_status="translation_pending")
+            return False
 
-        # 7. Pre-Translate (Optimal Solution for zero lag)
-        logger.info("Step 7: Background Pre-translation (Top 5 Languages)")
-        await pre_translate_top_stories()
+        if "failed" in collection.values():
+            _set_cycle_status(last_news_cycle_status="collection_partial")
+            return False
+        _set_cycle_status(last_news_cycle_run=datetime.utcnow().isoformat(),
+                          last_news_cycle_status="ready")
+        return True
 
     except Exception as e:
         logger.error(f"Error in news cycle: {e}")
@@ -290,22 +358,9 @@ async def run_news_cycle():
             )
         except Exception as alert_err:
             logger.error(f"Failed to dispatch background error email: {alert_err}")
-        # Final emergency update of timestamp to prevent infinite retry loops if one article is toxic
-        with SessionLocal() as db_cfg:
-            try:
-                from src.database.models import SystemConfig
-                entry = db_cfg.query(SystemConfig).filter(SystemConfig.config_key == "last_news_cycle_run").first()
-                if not entry:
-                    entry = SystemConfig(config_key="last_news_cycle_run")
-                    db_cfg.add(entry)
-                entry.config_value = datetime.utcnow().isoformat()
-                db_cfg.commit()
-            except:
-                db_cfg.rollback()
+        _set_cycle_status(last_news_cycle_status="failed")
+        return False
 
-        logger.info("--------------------------------------------------")
-        logger.info("FINISHED WITH ERRORS | NEXT CYCLE IN 15 MINUTES")
-        logger.info("--------------------------------------------------")
 
 async def check_topic_tracking(db: Session):
     """Check for new articles matching tracked topics and notify users via SMS and/or email."""
@@ -317,7 +372,8 @@ async def check_topic_tracking(db: Session):
         
         # Look for news from the last hour that matches active tracks
         one_hour_ago = datetime.utcnow() - timedelta(hours=1)
-        new_articles = db.query(VerifiedNews).filter(VerifiedNews.created_at > one_hour_ago).all()
+        new_articles = db.query(VerifiedNews).filter(VerifiedNews.created_at > one_hour_ago, VerifiedNews.is_fake.is_(False),
+                                                   VerifiedNews.archived_at.is_(None)).all()
         
         if not new_articles:
             return
@@ -330,19 +386,19 @@ async def check_topic_tracking(db: Session):
         
         for track in tracks:
             user = track.user
-            if not user:
+            if not user or not (user.notification_preferences or {}).get("globalEnabled", True):
                 continue
-            if not user.phone and not user.email and not user.push_token:
+            phone = notification_phone(db, user)
+            if not phone and not user.email and not active_push_tokens(db, user):
                 continue
             
             for article in new_articles:
-                # Basic keyword matching
-                match = False
-                for kw in (track.topic_keywords or []):
-                    if kw.lower() in article.title.lower() or kw.lower() in (article.category or "").lower():
-                        match = True
-                        break
-                
+                if article.id == track.news_id or article.created_at <= track.created_at:
+                    continue
+                from src.delivery.user_retention import topic_terms
+                terms = set(topic_terms(article.title, article.summary_bullets))
+                tracked = {str(word).casefold() for word in track.topic_keywords or []}
+                match = bool(tracked) and len(terms & tracked) >= min(2, len(tracked))
                 if match:
                     # CHECK FOR DUPLICATE
                     already_notified = db.query(TrackNotification).filter(
@@ -363,11 +419,12 @@ async def check_topic_tracking(db: Session):
 
                         logger.info(f"Topic Match Found! Notifying user {user.id} for '{article.title}'")
                         
+                        delivered = False
                         # Send SMS if phone exists
-                        if user.phone:
+                        if phone:
                             try:
-                                await NotificationManager.send_sms(
-                                    user.phone, 
+                                delivered = await NotificationManager.send_sms(
+                                    phone,
                                     f"Tracked Intelligence: '{article.title}' matches your search. Read more: {article.url}"
                                 )
                             except Exception as se:
@@ -378,23 +435,26 @@ async def check_topic_tracking(db: Session):
                             try:
                                 subject = f"📡 Intelligence Alert: {article.title}"
                                 html_body = email_mgr.build_topic_tracking_html(article, user.email)
-                                email_mgr.send_email(user.email, subject, html_body)
+                                delivered = await asyncio.to_thread(email_mgr.send_email, user.email, subject, html_body) or delivered
                             except Exception as ee:
                                 logger.warning(f"Failed to send tracking Email: {ee}")
                                 
                         # Send Push Notification if push_token exists
-                        if user.push_token:
+                        if push_allowed(db, user, article.category, push_kind(article.category, article.sub_category)):
                             try:
-                                article_url = f"https://ai-news.uniintel.com/article/{article.id}"
-                                NotificationManager.send_push_notification(
-                                    tokens=[user.push_token],
+                                accepted = await asyncio.to_thread(
+                                    NotificationManager.send_push_notification,
+                                    tokens=active_push_tokens(db, user),
                                     title=f"📡 Tracked Topic: {track.topic_keywords[0] if track.topic_keywords else 'Intelligence Alert'}",
                                     body=article.title,
-                                    data={"url": article_url, "news_id": str(article.id), "type": "tracked_alert"}
+                                    data={"news_id": str(article.id), "articleId": str(article.id), "type": "tracked_alert"}
                                 )
+                                delivered = bool(accepted) or delivered
                             except Exception as pe:
                                 logger.warning(f"Failed to send tracking push notification: {pe}")
                                 
+                        if not delivered:
+                            continue
                         # RECORD NOTIFICATION
                         db.add(TrackNotification(user_id=user.id, news_id=article.id))
                         db.commit()
@@ -405,75 +465,19 @@ async def check_topic_tracking(db: Session):
 
 
 async def pre_translate_top_stories():
-    """
-    Perform background translation for the entire DailyDigest and newly verified/analyzed
-    news articles (AOT background translation) into major target regional languages.
-    This ensures that when users open the app in these languages, all content loads instantly.
-    """
-    try:
-        from src.database.models import DailyDigest, SessionLocal, VerifiedNews
-        from src.utils.translator import NewsTranslator
-        
-        target_langs = ["Hindi", "Telugu", "Tamil", "Kannada", "Malayalam"]
-        translator = NewsTranslator()
-        
-        with SessionLocal() as db:
-            # 1. Fetch latest published digest stories
-            latest = db.query(DailyDigest).filter(DailyDigest.is_published == True).order_by(DailyDigest.date.desc()).first()
-            digest_stories = []
-            if latest and latest.content_json:
-                for key in ["top_stories", "breaking_news", "trending_news"]:
-                    digest_stories.extend(latest.content_json.get(key, []))
-            
-            # 2. Fetch newly verified/analyzed articles from the last 2 hours
-            cutoff = datetime.utcnow() - timedelta(hours=2)
-            new_articles = db.query(VerifiedNews).filter(
-                VerifiedNews.created_at >= cutoff
-            ).all()
-            
-            newly_verified_stories = [
-                {
-                    "id": a.id,
-                    "title": a.title,
-                    "bullets": a.summary_bullets or [],
-                    "why": a.why_it_matters or "",
-                    "affected": a.who_is_affected or ""
-                }
-                for a in new_articles
-            ]
-            
-            # 3. Combine and deduplicate stories
-            all_stories_map = {}
-            for s in digest_stories + newly_verified_stories:
-                story_id = s.get("id")
-                if story_id:
-                    all_stories_map[str(story_id)] = s
-            
-            all_stories = list(all_stories_map.values())[:40]
-            if not all_stories:
-                logger.warning("No stories found for AOT pre-translation.")
-                return
-            
-            # Prepare data structure for translator
-            node_data = {"stories": all_stories}
-            
-            logger.info(f"AOT Pre-translating {len(all_stories)} total stories into {len(target_langs)} languages...")
-            
-            # Run translations sequentially to avoid overwhelming API rate limits
-            for lang in target_langs:
-                try:
-                    logger.info(f"Pre-translating to {lang}...")
-                    # translate_node_bulk handles its own internal caching and DB updates
-                    await translator.translate_node_bulk(node_data, lang)
-                    # Small rest between languages
-                    await asyncio.sleep(2) 
-                except Exception as lang_err:
-                    logger.error(f"Pre-translation failed for {lang}: {lang_err}")
-                    
-            logger.info("✅ Background AOT Pre-translation complete.")
+    from src.delivery.web_dashboard import warm_localized_dashboards
 
-    except Exception as e:
-        logger.error(f"Global Pre-translation error: {e}")
+    # The configured languages are warmed first, followed by other supported feeds.
+    languages = os.getenv("PRETRANSLATE_LANGUAGES", "hi,te,ta,kn,ml").split(",")
+    from src.utils.translator import LANGUAGE_CODES, normalize_language
+    selected = [lang for lang in map(normalize_language, languages)
+                if lang != "english" and lang in LANGUAGE_CODES.values()]
+    translator = NewsTranslator()
+    try:
+        with SessionLocal() as db:
+            return await warm_localized_dashboards(db, translator, selected)
+    finally:
+        await translator.close()
 
 
 async def run_twitter_only_cycle():
@@ -517,14 +521,16 @@ def start_scheduler():
         
         loop = asyncio.new_event_loop()
         asyncio.set_event_loop(loop)
-        loop.run_until_complete(run_news_cycle())
-        loop.close()
+        try:
+            completed = loop.run_until_complete(run_news_cycle())
+        finally:
+            loop.close()
         
         end_time = datetime.now()
         duration = (end_time - run_time).total_seconds()
         
-        logger.info(f"--- ✅ NEWS CYCLE SUCCESSFUL (Took {duration:.1f} seconds) ---")
-        logger.info(f"--- 🕰️  STANDBY: Next automated update at {next_run.strftime('%H:%M:%S')} ---")
+        logger.info("News cycle finished after {:.1f}s, complete={}", duration, completed)
+
 
     def _run_async_twitter():
         import asyncio
@@ -602,10 +608,10 @@ def start_scheduler():
                         for b in brief_list:
                             title = b.get("title") or b.get("headline")
                             if title:
-                                formatted_brief.append({"title": title})
+                                formatted_brief.append({"title": title, "category": b.get("category")})
                         
                         if formatted_brief:
-                            NotificationManager.send_daily_brief(db, formatted_brief)
+                            await asyncio.to_thread(NotificationManager.send_daily_brief, db, formatted_brief)
                             logger.info(f"Morning brief push sent with {len(formatted_brief)} items.")
                         else:
                             logger.warning("No titles found in brief list for push.")
@@ -624,17 +630,25 @@ def start_scheduler():
         minutes=15, 
         next_run_time=run_date, 
         id='full_news_cycle',
-        max_instances=3, 
+        max_instances=1,
         misfire_grace_time=3600,
         coalesce=True
     )
     
-    # Daily Morning Brief Push (Everyday at 6:00 AM Asia/Kolkata)
+    try:
+        morning_hour, morning_minute = map(int, SCHEDULE_TIME.split(":"))
+        if morning_hour not in range(24) or morning_minute not in range(60):
+            raise ValueError
+    except ValueError:
+        logger.warning("Invalid SCHEDULE_TIME field. Using 06:00 Asia/Kolkata.")
+        morning_hour, morning_minute = 6, 0
+
+    # Daily morning push in Asia/Kolkata.
     scheduler.add_job(
         _run_morning_brief_push,
         'cron',
-        hour=6,
-        minute=0,
+        hour=morning_hour,
+        minute=morning_minute,
         timezone='Asia/Kolkata',
         id='daily_morning_brief_push',
         misfire_grace_time=3600,
@@ -649,7 +663,7 @@ def start_scheduler():
         minute=30, 
         timezone='Asia/Kolkata',
         id='daily_newspaper_update',
-        max_instances=3,
+        max_instances=1,
         misfire_grace_time=3600,
         coalesce=True
     )
@@ -672,6 +686,7 @@ def start_scheduler():
         'cron',
         hour=3,
         minute=0,
+        timezone='Asia/Kolkata',
         id='data_retention_job',
         misfire_grace_time=3600,
         coalesce=True

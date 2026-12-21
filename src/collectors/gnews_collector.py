@@ -1,5 +1,6 @@
 import os
 import requests
+from src.config.countries import GNEWS_COUNTRIES
 import logging
 from datetime import datetime
 from typing import List, Dict, Any
@@ -29,14 +30,19 @@ class GNewsCollector:
         if not self.api_keys: return None
         return random.choice(self.api_keys)
 
-    def fetch_country_news(self, countries: List[str] = ['us', 'gb', 'jp', 'in', 'ru', 'de', 'fr', 'sg']) -> int:
+    def fetch_country_news(self, countries: List[str] | None = None) -> int:
         """
         Fetch specialized intelligence and top headlines for specific countries.
         """
+        self.last_fetch_status = "skipped"
         if not self.api_keys:
             return 0
 
+        countries = GNEWS_COUNTRIES if countries is None else countries
+        self.last_fetch_status = "failed"
         total_saved = 0
+        success_count = 0
+        attempt_count = 0
         
         # Specialized Country Features Mapping
         specialized_features = {
@@ -74,6 +80,7 @@ class GNewsCollector:
             
         logger.info(f"GNews: Cycle Targets: {target_countries}")
 
+        usable_keys = list(dict.fromkeys(self.api_keys))
         for country in target_countries:
             try:
                 queries = [None] # Default to top headlines
@@ -81,39 +88,37 @@ class GNewsCollector:
                     queries.append(specialized_features[country])
 
                 for query in queries:
+                    attempt_count += 1
                     endpoint = "search" if query else "top-headlines"
-                    current_key = self._get_api_key()
-                    logger.info(f"GNews: Fetching {endpoint} for {country} (Query: {query})...")
-                    
                     params = {
-                        "lang": "en" if country not in ['jp', 'cn', 'ru', 'de', 'fr'] else None,
-                        "country": country,
-                        "max": 10,
-                        "apikey": current_key
+                        "lang": {"jp": "ja", "cn": "zh", "ru": "ru", "de": "de", "fr": "fr"}.get(country, "en"),
+                        "country": country, "max": 10,
                     }
-                    
-                    if query: params["q"] = query
-                    
-                    # For non-English countries, GNews often works better with localized lang or no lang constraint
-                    if not query: # Only override lang for general top-headlines
-                        if country == 'jp': params['lang'] = 'ja'
-                        if country == 'ru': params['lang'] = 'ru'
-                        if country == 'de': params['lang'] = 'de'
-                        if country == 'fr': params['lang'] = 'fr'
-                        if country == 'in': params['lang'] = 'en' # India often wants English, but can support 'hi' if requested
-                    
-                    response = requests.get(f"{self.base_url}/{endpoint}", params=params)
-                    if response.status_code == 200:
-                        articles = response.json().get('articles', [])
-                        total_saved += self._save_articles(articles, country)
-                    elif response.status_code == 403:
-                        logger.warning(f"GNews: API Quota reached for today (403). Skipping remaining targets. Reset at 00:00 UTC.")
-                        return total_saved # Stop immediately
-                    else:
-                        logger.error(f"GNews error for {country} ({endpoint}): {response.status_code} - {response.text}")
+                    if query:
+                        params["q"] = query
+                    for current_key in list(usable_keys):
+                        response = requests.get(f"{self.base_url}/{endpoint}",
+                                                params={**params, "apikey": current_key}, timeout=10)
+                        if response.status_code == 200:
+                            total_saved += self._save_articles(response.json().get("articles", []), country)
+                            success_count += 1
+                            break
+                        if response.status_code in (401, 403, 429):
+                            usable_keys.remove(current_key)
+                            logger.warning("GNews key unavailable (status %s)", response.status_code)
+                        else:
+                            logger.warning("GNews request failed for %s, status %s", country, response.status_code)
+                            break
+                    if not usable_keys:
+                        break
             except Exception as e:
-                logger.error(f"GNews fetch failed for {country}: {e}")
+                logger.warning("GNews fetch failed for %s (%s)", country, type(e).__name__)
         
+            if not usable_keys:
+                break
+
+        if success_count:
+            self.last_fetch_status = "completed" if usable_keys and success_count == attempt_count else "partial"
         return total_saved
 
     def _save_articles(self, articles: List[Dict[str, Any]], country_code: str) -> int:

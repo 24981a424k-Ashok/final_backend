@@ -1,6 +1,8 @@
 import feedparser
+import requests
+from src.config.countries import RSS_SOURCE_COUNTRIES, COUNTRY_REGISTRY
 import logging
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 from dateutil import parser
 from typing import List, Dict, Any
 from src.database.models import SessionLocal, RawNews
@@ -105,9 +107,76 @@ RSS_FEEDS = {
     "cnn-us": "http://rss.cnn.com/rss/cnn_us.rss" # USA
 }
 
+# Direct publisher feeds, independent of the national edition aggregator.
+BACKUP_FEEDS = {
+    "my": "https://www.freemalaysiatoday.com/feed/",
+    "ma": "https://www.moroccoworldnews.com/feed/",
+    "qa": "https://thepeninsulaqatar.com/rssFeed/1",
+    "au": "https://www.theguardian.com/australia-news/rss",
+    "gb": "https://www.theguardian.com/uk-news/rss",
+    "us": "https://rss.nytimes.com/services/xml/rss/nyt/US.xml",
+    "ca": "https://www.cbc.ca/webfeed/rss/rss-canada",
+    "nz": "https://www.rnz.co.nz/rss/national.xml",
+    "jp": "https://www3.nhk.or.jp/rss/news/cat0.xml",
+    "de": "https://www.tagesschau.de/xml/rss2/",
+    "fr": "https://www.lemonde.fr/rss/une.xml",
+    "es": "https://feeds.elpais.com/mrss-s/pages/ep/site/elpais.com/portada",
+    "it": "https://www.ansa.it/sito/ansait_rss.xml",
+    "br": "https://g1.globo.com/rss/g1/",
+    "in": "https://www.thehindu.com/news/national/feeder/default.rss",
+    "pk": "https://www.dawn.com/feeds/home",
+    "bd": "https://www.thedailystar.net/frontpage/rss.xml",
+    "za": "https://feeds.news24.com/articles/news24/TopStories/rss",
+    "ng": "https://punchng.com/feed/",
+    "ke": "https://www.standardmedia.co.ke/rss/headlines.php",
+    "ph": "https://newsinfo.inquirer.net/feed",
+    "id": "https://www.antaranews.com/rss/terkini.xml",
+    "nl": "https://feeds.nos.nl/nosnieuwsalgemeen",
+}
+
+ENGLISH_FEEDS = {
+    "gh": "https://www.myjoyonline.com/feed/",
+    "vn": "https://e.vnexpress.net/rss/news.rss",
+    "ie": "https://www.rte.ie/feeds/rss/?index=/news/",
+    "ar": "https://buenosairesherald.com/feed",
+    "tr": "https://www.dailysabah.com/rss/turkiye",
+    "ca": "https://globalnews.ca/canada/feed/",
+    "pl": "https://notesfrompoland.com/feed/",
+    "hu": "https://dailynewshungary.com/feed/",
+    "mx": "https://mexiconewsdaily.com/feed/",
+    "ph": "https://www.philstar.com/rss/headlines",
+    "jp": "https://www.japantimes.co.jp/feed/",
+    "cn": "https://www.chinadaily.com.cn/rss/china_rss.xml",
+    "hk": "https://www.scmp.com/rss/2/feed",
+    "tw": "https://focustaiwan.tw/rss/aall.xml",
+    "in": "https://www.thehindu.com/news/national/feeder/default.rss",
+    "bd": "https://www.thedailystar.net/frontpage/rss.xml",
+    "il": "https://www.timesofisrael.com/feed/",
+    "eg": "https://www.dailynewsegypt.com/feed/",
+    "sa": "https://www.arabnews.com/rss.xml",
+    "ae": "https://www.khaleejtimes.com/arc/outboundfeeds/rss/",
+    "gr": "https://www.ekathimerini.com/feed/",
+    "ua": "https://kyivindependent.com/rss/",
+    "kr": "https://en.yna.co.kr/RSS/news.xml",
+    "th": "https://www.bangkokpost.com/rss/data/topstories.xml",
+    "ru": "https://www.themoscowtimes.com/rss/news",
+    "sg": "https://www.channelnewsasia.com/api/v1/rss-outbound-feed?_format=xml",
+    "pt": "https://www.theportugalnews.com/rss",
+}
+
 class RSSCollector:
     def __init__(self):
-        self.feeds = RSS_FEEDS
+        self.feeds = dict(RSS_FEEDS)
+        from src.utils.translator import LANGUAGE_CODES
+        codes = {name: code for code, name in LANGUAGE_CODES.items()}
+        for country, (_, language, _) in COUNTRY_REGISTRY.items():
+            edition = country.upper()
+            locale = codes[language]
+            if country in ("cn", "tw", "hk"):
+                locale = "zh-Hans" if country == "cn" else "zh-Hant"
+            self.feeds["edition-" + country] = (
+                f"https://news.google.com/rss?hl={locale}&gl={edition}&ceid={edition}:{locale}"
+            )
 
     def fetch_recent_news(self) -> int:
         """
@@ -118,19 +187,20 @@ class RSSCollector:
         
         total_saved = 0
         all_articles = []
-        
+        failures = 0
+
         def fetch_feed(source_name, feed_url):
             try:
-                # Parse the feed with a global timeout via socket (hacky but works for feedparser)
-                import socket
-                socket.setdefaulttimeout(10) # 10s per feed
-                
-                feed = feedparser.parse(feed_url)
-                if feed.bozo:
-                    logger.warning(f"Potential issue parsing feed {source_name}: {feed.bozo_exception}")
+                response = requests.get(feed_url, timeout=10)
+                response.raise_for_status()
+                feed = feedparser.parse(response.content)
+                if feed.bozo and not feed.entries:
+                    return None
 
                 local_articles = []
-                for entry in feed.entries:
+                for entry in (feed.entries[:25] if source_name.startswith("edition-") else feed.entries):
+                    if not entry.get("title") or not (entry.get("link") or "").startswith(("https://","http://")):
+                        continue
                     published_at = self._parse_date(entry)
                     if self._is_recent(published_at):
                         image_url = self._extract_image(entry)
@@ -145,57 +215,56 @@ class RSSCollector:
                             "url_to_image": image_url,
                             "country_code": self._detect_country(source_name)
                         })
+                if source_name.startswith("edition-"):
+                    # Keep the lead and prefer pictures for the other two slots.
+                    local_articles[1:] = sorted(local_articles[1:], key=lambda a: not a["url_to_image"])
+                    return local_articles[:3]
                 return local_articles
             except Exception as e:
-                logger.error(f"Error fetching RSS feed {source_name}: {e}")
-                return []
+                logger.warning("RSS feed %s failed (%s)", source_name, type(e).__name__)
+                return None
 
         logger.info(f"Starting parallel fetch for {len(self.feeds)} RSS feeds...")
         with concurrent.futures.ThreadPoolExecutor(max_workers=15) as executor:
             future_to_feed = {executor.submit(fetch_feed, name, url): name for name, url in self.feeds.items()}
             for future in concurrent.futures.as_completed(future_to_feed):
                 articles = future.result()
-                if articles:
+                if articles is None:
+                    failures += 1
+                else:
                     all_articles.extend(articles)
 
+            from src.config.countries import country_coverage
+            # A headline-only edition should also try the direct publisher.
+            missing = country_coverage([a for a in all_articles if a.get("url_to_image")])["missing"]
+            backups = [executor.submit(fetch_feed, "edition-" + code, BACKUP_FEEDS[code])
+                       for code in missing if code in BACKUP_FEEDS and "edition-" + code in self.feeds]
+            from src.config.countries import english_home_candidate
+            english_missing = country_coverage([a for a in all_articles if english_home_candidate(a) and a.get("url_to_image")])["missing"]
+            backups.extend(executor.submit(fetch_feed, "edition-" + code, ENGLISH_FEEDS[code])
+                           for code in english_missing if code in ENGLISH_FEEDS and "edition-" + code in self.feeds
+                           and not (code in missing and BACKUP_FEEDS.get(code) == ENGLISH_FEEDS[code]))
+            for future in concurrent.futures.as_completed(backups):
+                all_articles.extend(future.result() or [])
+        self.coverage = country_coverage(all_articles)
+        self.coverage["backups_attempted"] = len(backups)
+        logger.log(logging.INFO if self.coverage["target_met"] else logging.WARNING,
+                   "RSS coverage %s", self.coverage)
+        self.last_fetch_status = "failed" if failures == len(self.feeds) and not all_articles else "partial" if failures or not self.coverage["target_met"] else "completed"
         if all_articles:
+            from src.collectors.feed_images import enrich_publisher_images, merge_feed_images
+            all_articles = merge_feed_images(all_articles, "url_to_image")
+            enrich_publisher_images(all_articles, "url_to_image", limit=16)
             saved = self._save_articles(all_articles)
             total_saved += saved
             logger.info(f"Parallel RSS fetch complete. Total items found: {len(all_articles)}, Saved: {saved}")
                 
         return total_saved
 
-    def _extract_image(self, entry) -> str:
-        """Try to find an image URL in common RSS fields"""
-        # 1. media_content
-        if 'media_content' in entry:
-            for media in entry.media_content:
-                if media.get('type', '').startswith('image') or media.get('medium') == 'image':
-                    return media.get('url')
-        
-        # 2. media_thumbnail
-        if 'media_thumbnail' in entry:
-            return entry.media_thumbnail[0].get('url')
-            
-        # 3. links (enclosure)
-        if 'links' in entry:
-            for link in entry.links:
-                if link.get('rel') == 'enclosure' and link.get('type', '').startswith('image'):
-                    return link.get('href')
-                    
-        # 4. Parse summary HTML (Basic check)
-        summary = entry.get("summary", "") or entry.get("description", "")
-        if '<img' in summary:
-            # Very naive extraction, can be improved with BeautifulSoup if needed
-            try:
-                start = summary.find('src="') + 5
-                end = summary.find('"', start)
-                if start > 4 and end > start:
-                    return summary[start:end]
-            except:
-                pass
-                
-        return None
+    def _extract_image(self, entry):
+        from src.collectors.feed_images import feed_image
+        return feed_image(entry)
+
 
     def _parse_date(self, entry) -> datetime:
         """Attempt to parse date from common RSS fields"""
@@ -214,7 +283,7 @@ class RSSCollector:
                 dt = parser.parse(date_str, tzinfos=tzinfos)
                 # Ensure we return a naive UTC datetime
                 if dt.tzinfo:
-                    dt = dt.astimezone(datetime.now().astimezone().tzinfo).replace(tzinfo=None)
+                    dt = dt.astimezone(timezone.utc).replace(tzinfo=None)
                 return dt
             except Exception:
                 pass
@@ -224,35 +293,20 @@ class RSSCollector:
         """Check if date is within last 24 hours"""
         cutoff = datetime.utcnow() - timedelta(hours=24)
         if date_obj.tzinfo:
-            date_obj = date_obj.replace(tzinfo=None)
+            date_obj = date_obj.astimezone(timezone.utc).replace(tzinfo=None)
         return date_obj > cutoff
 
     def _detect_country(self, source_id: str) -> str:
         """Map source IDs to country codes for auto-tagging"""
-        mapping = {
-            "nhk-japan": "jp",
-            "guardian-uk": "gb",
-            "bbc-news": "gb",
-            "bbc-world": "gb",
-            "bbc-sports": "gb",
-            "tagesschau-de": "de",
-            "lemonde-fr": "fr",
-            "kommersant-ru": "ru",
-            "straitstimes-singapore": "sg",
-            "nyt-us": "us",
-            "cnn-us": "us",
-            "cnn-politics": "us",
-            "cnn-international": "us",
-            "times-of-india": "in",
-            "ndtv-top": "in",
-            "news18-india": "in"
-        }
-        return mapping.get(source_id)
+        if source_id.startswith("edition-"):
+            return source_id.split("-", 1)[1]
+        return RSS_SOURCE_COUNTRIES.get(source_id)
 
     def _save_articles(self, articles: List[Dict[str, Any]]) -> int:
         session = SessionLocal()
         count = 0
         try:
+            from src.collectors.feed_images import article_image
             seen_urls = set()
             for article in articles:
                 url = article.get('url')
@@ -265,6 +319,8 @@ class RSSCollector:
                 
                 exists = session.query(RawNews).filter(RawNews.url == url).first()
                 if exists:
+                    if article.get("url_to_image") and not article_image({"image": exists.url_to_image}):
+                        exists.url_to_image = article["url_to_image"]
                     continue
                 
                 seen_urls.add(url)
@@ -284,11 +340,12 @@ class RSSCollector:
                         content=article['content'],
                         country=article.get('country_code') # Explicitly save detected country
                     )
-                    session.add(raw_news)
-                    session.flush() # Flush to catch integrity errors early
+                    with session.begin_nested():
+                        session.add(raw_news)
+                        session.flush()
                     count += 1
                 except Exception as e:
-                    session.rollback() # Rollback the failed insertion
+                    # Only this row was rolled back by the savepoint.
                     # logger.debug(f"Skipping duplicate or invalid article: {url}")
                     continue
             

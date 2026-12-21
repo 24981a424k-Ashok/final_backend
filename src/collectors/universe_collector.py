@@ -1,10 +1,11 @@
 import feedparser
+import httpx
 import logging
 import os
 import random
 import asyncio
 import json
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 from dateutil import parser
 from typing import List, Dict, Any
 from src.config import settings
@@ -13,6 +14,13 @@ from src.database.models import SessionLocal, VerifiedNews
 from sqlalchemy import or_
 
 logger = logging.getLogger(__name__)
+
+async def _fetch_feed(url):
+    async with httpx.AsyncClient(timeout=10, follow_redirects=True) as client:
+        response = await client.get(url)
+        response.raise_for_status()
+    return await asyncio.to_thread(feedparser.parse, response.content)
+
 
 UNIVERSE_SOURCES = {
     "BBC News": "http://feeds.bbci.co.uk/news/world/rss.xml",
@@ -86,6 +94,8 @@ class UniverseCollector:
         if not relevant_articles:
             return {"top_stories": [], "breaking_news": [], "videos": [], "newspaper_summary": "", "newspapers": []}
 
+        from src.collectors.feed_images import enrich_publisher_images
+        await asyncio.to_thread(enrich_publisher_images, relevant_articles[:15], "image_url")
         # 3. Analyze with OpenAI (batch processing) - Reduced Batch to 15 for better speed
         analyzed_news = await self._analyze_with_rotation(relevant_articles[:15], country)
         
@@ -96,34 +106,7 @@ class UniverseCollector:
         # 5. Discover Regional Newspapers
         newspapers = await self._fetch_regional_newspapers(country)
 
-        # 6. Merge with Local Verified News (Deduplicated)
-        db = SessionLocal()
-        try:
-            local_verified = db.query(VerifiedNews).filter(
-                or_(
-                    VerifiedNews.country.ilike(f"%{country}%"),
-                    VerifiedNews.title.ilike(f"%{country}%")
-                )
-            ).order_by(VerifiedNews.impact_score.desc()).limit(10).all()
-            
-            seen_titles = {a['news_headline'].lower() for a in analyzed_news}
-            for v in local_verified:
-                if v.title.lower() not in seen_titles:
-                    analyzed_news.append({
-                        "source_name": v.source_name or "Global Intel",
-                        "news_headline": v.title,
-                        "intelligence_summary": v.summary_bullets or [v.why_it_matters],
-                        "why_it_matters_to_" + country: v.why_it_matters,
-                        "bias_rating": v.bias_rating or "Neutral",
-                        "impact_score": v.impact_score or 7,
-                        "url": f"/article/{v.id}",
-                        "image_url": getattr(v, 'url_to_image', None) or v.analysis.get('image_url') if v.analysis else None,
-                        "audio_url": getattr(v, 'audio_url', None),
-                        "time_ago": "Verified Node"
-                    })
-        finally:
-            db.close()
-
+        # The caller already searched verified stories by exact country.
         # 7. Structure into Dashboard Categories - INCREASED Quantities
         structured_data = {
             "top_stories": analyzed_news[5:20] if len(analyzed_news) > 20 else analyzed_news[5:], 
@@ -141,7 +124,7 @@ class UniverseCollector:
         try:
             # Targeted search for newspapers in that country
             url = f"https://news.google.com/rss/search?q=top+newspapers+in+{country.replace(' ', '+')}&hl=en-US&gl=US&ceid=US:en"
-            feed = feedparser.parse(url)
+            feed = await _fetch_feed(url)
             
             seen_sources = set()
             for entry in feed.entries[:10]:
@@ -184,20 +167,23 @@ class UniverseCollector:
                 is_groq = key.startswith("gsk_")
                 if is_groq:
                     client = AsyncOpenAI(api_key=key, base_url="https://api.groq.com/openai/v1")
-                    model = "llama-3.3-70b-versatile"
+                    model = settings.GROQ_CHAT_MODEL
                 else:
                     client = AsyncOpenAI(api_key=key)
                     model = "gpt-4o-mini"
                     
-                response = await client.chat.completions.create(
-                    model=model,
-                    messages=[{"role": "user", "content": prompt}],
-                    max_tokens=150,
-                    timeout=10
-                )
-                res = response.choices[0].message.content.strip()
-                await client.close()
-                return res
+                try:
+                    response = await client.chat.completions.create(
+                        model=model,
+                        messages=[{"role": "user", "content": prompt}],
+                        max_completion_tokens=1000,
+                        **({"reasoning_effort": "low"} if model.startswith("openai/gpt-oss-") else {}),
+                        timeout=10
+                    )
+                    res = response.choices[0].message.content.strip()
+                    return res
+                finally:
+                    await client.close()
             except:
                 continue
         
@@ -219,7 +205,7 @@ class UniverseCollector:
 
     async def _fetch_from_rss(self, source_name: str, url: str) -> List[Dict[str, Any]]:
         try:
-            feed = feedparser.parse(url)
+            feed = await _fetch_feed(url)
             articles = []
             cutoff = datetime.utcnow() - timedelta(days=7) 
             
@@ -243,26 +229,15 @@ class UniverseCollector:
 
     def _generate_hybrid_fallback(self, articles: List[Dict[str, Any]], country: str) -> List[Dict[str, Any]]:
         """Generates structured intelligence cards without using OpenAI."""
+        import html, re
         fallbacks = []
-        for art in articles[:15]: # Increased fallback pool
-            impact = 6
-            if any(word in art['title'].lower() for word in ['war', 'deal', 'crisis', 'attack', 'dead', 'treaty', 'protest']):
-                impact = 8
-            
+        for art in articles[:15]:
+            summary = html.unescape(re.sub(r"<[^>]*>", " ", art.get("content") or "")).strip()
             fallbacks.append({
-                "source_name": art['source_name'],
-                "news_headline": art['title'],
-                "intelligence_summary": [
-                    f"Reported from {art['source_name']}.",
-                    "Recent updates indicate shifting regional dynamics.",
-                    "Strategic interests remain under observation."
-                ],
-                "why_it_matters_to_" + country: f"Direct impact on {country}'s regional stability and international relations.",
-                "bias_rating": "Neutral",
-                "impact_score": impact,
-                "url": art['url'],
-                "image_url": art['image_url'],
-                "time_ago": "Recently"
+                "source_name": art["source_name"], "news_headline": art["title"],
+                "intelligence_summary": [summary[:500]] if summary and summary != art["title"] else [],
+                "url": art["url"], "image_url": art.get("image_url"),
+                "published_at": art.get("published_at")
             })
         return fallbacks
 
@@ -270,20 +245,15 @@ class UniverseCollector:
         date_str = entry.get("published") or entry.get("updated") or entry.get("date")
         if date_str:
             try:
-                return parser.parse(date_str).replace(tzinfo=None)
+                dt = parser.parse(date_str)
+                return dt.astimezone(timezone.utc).replace(tzinfo=None) if dt.tzinfo else dt
             except: pass
         return datetime.utcnow()
 
-    def _extract_image(self, entry) -> str:
-        if 'media_content' in entry:
-            for media in entry.media_content:
-                if media.get('type', '').startswith('image'):
-                    return media.get('url')
-        if 'links' in entry:
-            for link in entry.links:
-                if link.get('rel') == 'enclosure' and link.get('type', '').startswith('image'):
-                    return link.get('href')
-        return None
+    def _extract_image(self, entry):
+        from src.collectors.feed_images import feed_image
+        return feed_image(entry)
+
 
     async def search_global(self, query: str, db: SessionLocal) -> List[Dict[str, Any]]:
         """
@@ -349,38 +319,42 @@ class UniverseCollector:
                 is_groq = key.startswith("gsk_")
                 if is_groq:
                     client = AsyncOpenAI(api_key=key, base_url="https://api.groq.com/openai/v1")
-                    model = "llama-3.3-70b-versatile"
+                    model = settings.GROQ_CHAT_MODEL
                 else:
                     client = AsyncOpenAI(api_key=key)
                     model = "gpt-4o-mini"
                     
-                # REDUCED TIMEOUT: 15s for search speed
-                response = await client.chat.completions.create(
-                    model=model,
-                    messages=[
-                        {"role": "system", "content": "You are a global intelligence analyst. Output ONLY JSON."},
-                        {"role": "user", "content": prompt}
-                    ],
-                    timeout=15, 
-                    temperature=0.2
-                )
-                raw_content = response.choices[0].message.content
-                if "```json" in raw_content:
-                    raw_content = raw_content.split("```json")[1].split("```")[0].strip()
-                
-                analysis = json.loads(raw_content)
-                
-                for item in analysis:
-                    matching_art = next((a for a in articles if item['news_headline'].lower() in a['title'].lower() or a['title'].lower() in item['news_headline'].lower()), None)
-                    if matching_art:
-                        item['url'] = matching_art['url']
-                        item['image_url'] = matching_art['image_url']
-                        item['source_name'] = matching_art['source_name']
-                        item['time_ago'] = f"{random.randint(1,48)}m ago"
-                        results.append(item)
-                
-                await client.close()
-                return results 
+                try:
+                    # REDUCED TIMEOUT: 15s for search speed
+                    response = await client.chat.completions.create(
+                        model=model,
+                        messages=[
+                            {"role": "system", "content": "You are a global intelligence analyst. Output ONLY JSON."},
+                            {"role": "user", "content": prompt}
+                        ],
+                        timeout=15,
+                        temperature=0.2
+                    )
+                    raw_content = response.choices[0].message.content
+                    if "```json" in raw_content:
+                        raw_content = raw_content.split("```json")[1].split("```")[0].strip()
+
+                    analysis = json.loads(raw_content)
+
+                    for item in analysis:
+                        matching_art = next((a for a in articles if item['news_headline'].lower() in a['title'].lower() or a['title'].lower() in item['news_headline'].lower()), None)
+                        if matching_art:
+                            item['url'] = matching_art['url']
+                            item['image_url'] = matching_art['image_url']
+                            item['source_name'] = matching_art['source_name']
+                            item["published_at"] = matching_art.get("published_at")
+                            item.pop("time_ago", None)
+                            item.pop("id", None)
+                            results.append(item)
+
+                    return results
+                finally:
+                    await client.close()
             except Exception as e:
                 logger.warning(f"Universe Analysis API Key failure index {i}: {e}")
                 continue

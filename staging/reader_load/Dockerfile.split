@@ -1,0 +1,7 @@
+ARG RUNTIME=uniarc-local:split
+FROM ${RUNTIME}
+WORKDIR /app
+COPY main.py seed_newspapers.py ./
+COPY src/ src/
+COPY web/ web/
+COPY staging/reader_load/*.py ./

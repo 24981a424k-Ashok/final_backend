@@ -22,8 +22,8 @@ class TwilioHelper:
         Asynchronously send SMS using Twilio.
         Uses asyncio.to_thread to prevent blocking the event loop.
         """
-        if not self.client:
-            logger.warning(f"SMS Dispatch Skipped (Twilio offline). To: {to_number}")
+        if not self.client or not self.from_number:
+            logger.warning("SMS configuration is incomplete")
             return False
         
         try:
@@ -37,15 +37,18 @@ class TwilioHelper:
                     to=to_number
                 )
             )
-            logger.info(f"SMS Dispatch Successful: {msg.sid} to {to_number}")
+            if not msg.sid or msg.status in ("failed", "undelivered", "canceled"):
+                logger.warning("SMS provider rejected the message")
+                return False
+            logger.info("SMS accepted by provider")
             return True
         except Exception as e:
-            logger.error(f"SMS Dispatch Failure to {to_number}: {e}")
+            logger.error("SMS dispatch failed ({})", getattr(e, "code", type(e).__name__))
             return False
 
     async def send_otp(self, to_number: str, otp: str) -> bool:
         """Sends a verification code via SMS."""
-        message = f"Your UniIntel Verification Code: {otp}. Valid for 5 minutes."
+        message = f"Your UNIARC verification code: {otp}. Valid for 5 minutes."
         return await self.send_sms(to_number, message)
 
 # Singleton instance

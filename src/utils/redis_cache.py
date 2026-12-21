@@ -2,6 +2,9 @@ import redis
 import json
 import logging
 import asyncio
+from collections import OrderedDict
+from fnmatch import fnmatchcase
+from threading import RLock
 from typing import Any, Optional
 from datetime import datetime, timedelta
 from src.config import settings
@@ -13,7 +16,9 @@ class RedisCacheManager:
         self.redis_client = None
         self.is_active = False
         # High-fidelity in-memory cache as backup and local-first store
-        self.in_memory_fallback = {}  # key -> {"data": val, "expires_at": datetime}
+        self.in_memory_fallback = OrderedDict()
+        self._memory_lock = RLock()
+        self._memory_limit = 1024
         self._init_redis()
 
     def _init_redis(self):
@@ -27,6 +32,7 @@ class RedisCacheManager:
                 settings.REDIS_URL, 
                 decode_responses=True, 
                 socket_connect_timeout=3,
+                socket_timeout=3,
                 socket_keepalive=True
             )
             # Test connection
@@ -34,7 +40,7 @@ class RedisCacheManager:
             self.is_active = True
             logger.info("Successfully connected to the remote Redis cache node.")
         except Exception as e:
-            logger.warning(f"Redis connection failed: {e}. Degrading gracefully to in-memory fallback caching.")
+            logger.warning("Redis connection failed (%s). Using local memory.", type(e).__name__)
             self.redis_client = None
             self.is_active = False
 
@@ -43,17 +49,21 @@ class RedisCacheManager:
         loop = asyncio.get_event_loop()
         return loop.run_in_executor(None, lambda: func(*args, **kwargs))
 
+    def _get_memory(self, key):
+        with self._memory_lock:
+            entry = self.in_memory_fallback.get(key)
+            if entry is None:
+                return None
+            if entry["expires_at"] <= datetime.utcnow():
+                self.in_memory_fallback.pop(key)
+                return None
+            self.in_memory_fallback.move_to_end(key)
+            return entry["data"]
+
     async def get(self, key: str) -> Optional[Any]:
         """Asynchronously get value from cache with silent graceful fallbacks."""
-        # 1. If Redis is inactive, check in-memory cache
         if not self.is_active or not self.redis_client:
-            entry = self.in_memory_fallback.get(key)
-            if entry:
-                if entry["expires_at"] > datetime.utcnow():
-                    return entry["data"]
-                else:
-                    del self.in_memory_fallback[key]
-            return None
+            return self._get_memory(key)
 
         # 2. Query Redis via executor
         try:
@@ -66,17 +76,17 @@ class RedisCacheManager:
             return None
         except Exception as e:
             logger.error(f"Redis GET failed for key '{key}': {e}. Falling back to local memory.")
-            # Fall back to local memory check in case connection dropped
-            entry = self.in_memory_fallback.get(key)
-            if entry and entry["expires_at"] > datetime.utcnow():
-                return entry["data"]
-            return None
+            return self._get_memory(key)
 
     async def set(self, key: str, value: Any, ttl: int = 300) -> bool:
         """Asynchronously write to cache with a specified TTL."""
         expires_at = datetime.utcnow() + timedelta(seconds=ttl)
         # Always maintain the in-memory fallback for local consistency
-        self.in_memory_fallback[key] = {"data": value, "expires_at": expires_at}
+        with self._memory_lock:
+            self.in_memory_fallback[key] = {"data": value, "expires_at": expires_at}
+            self.in_memory_fallback.move_to_end(key)
+            while len(self.in_memory_fallback) > self._memory_limit:
+                self.in_memory_fallback.popitem(last=False)
 
         if not self.is_active or not self.redis_client:
             return True
@@ -91,8 +101,8 @@ class RedisCacheManager:
 
     async def delete(self, key: str) -> bool:
         """Asynchronously invalidate a key from all caching layers."""
-        if key in self.in_memory_fallback:
-            del self.in_memory_fallback[key]
+        with self._memory_lock:
+            self.in_memory_fallback.pop(key, None)
 
         if not self.is_active or not self.redis_client:
             return True
@@ -106,20 +116,23 @@ class RedisCacheManager:
 
     async def clear_pattern(self, pattern: str) -> bool:
         """Asynchronously invalidate all keys matching a specific pattern (e.g. 'uniarc:*')."""
-        # Clear matching local in-memory keys
-        normalized_pattern = pattern.replace("*", "")
-        for k in list(self.in_memory_fallback.keys()):
-            if normalized_pattern in k:
-                del self.in_memory_fallback[k]
-
+        with self._memory_lock:
+            for key in list(self.in_memory_fallback):
+                if fnmatchcase(key, pattern):
+                    self.in_memory_fallback.pop(key, None)
         if not self.is_active or not self.redis_client:
             return True
-
-        try:
-            keys = await self._run_sync(self.redis_client.keys, pattern)
+        def clear_redis():
+            keys = []
+            for key in self.redis_client.scan_iter(match=pattern, count=200):
+                keys.append(key)
+                if len(keys) >= 200:
+                    self.redis_client.delete(*keys)
+                    keys.clear()
             if keys:
-                # Delete keys concurrently
-                await self._run_sync(self.redis_client.delete, *keys)
+                self.redis_client.delete(*keys)
+        try:
+            await self._run_sync(clear_redis)
             return True
         except Exception as e:
             logger.error(f"Redis clear_pattern failed for '{pattern}': {e}")

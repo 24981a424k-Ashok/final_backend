@@ -16,7 +16,7 @@ import json
 import logging
 import time
 import xml.etree.ElementTree as ET
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 from typing import List, Dict, Any, Optional
 
 logger = logging.getLogger(__name__)
@@ -36,6 +36,7 @@ AI_KEYWORDS = [
 
 # ─── Product Hunt credentials (loaded from environment) ──────────────────────
 import os as _os
+from src.config import settings
 PRODUCT_HUNT_TOKEN = _os.getenv("PRODUCT_HUNT_TOKEN", "")
 
 # ─── RSS Feeds ───────────────────────────────────────────────────────────────
@@ -96,6 +97,8 @@ def strip_html_tags(text: str) -> str:
     return html.unescape(cleaned_text).strip()
 
 
+from src.database.models import RawNews, SessionLocal
+
 class AiTechCollector:
     """
     Collects AI news & research, filters for AI relevance, summarizes with LLM,
@@ -142,15 +145,44 @@ class AiTechCollector:
         logger.info(f"🤖 After AI-relevance filter: {len(filtered)} articles")
 
         # 9. Deduplicate by URL
-        seen_urls = set()
-        unique = []
-        for a in filtered:
-            url = a.get("url", "")
-            if url and url not in seen_urls:
-                seen_urls.add(url)
-                unique.append(a)
+        from src.collectors.feed_images import merge_feed_images, article_image
+        unique = merge_feed_images(filtered, "image_url")
         logger.info(f"🤖 After deduplication: {len(unique)} articles")
 
+        # Skip existing stories before spending provider credits.
+        from src.collectors.feed_images import enrich_publisher_images
+        by_url = {item["url"]: item for item in unique}
+        with SessionLocal() as db:
+            existing = db.query(RawNews.url, RawNews.url_to_image).filter(
+                RawNews.url.in_(list(by_url))).all()
+        # Include previously collected articles missing a picture. Do network
+        # work outside the DB session and never resummarize an existing story.
+        repair = []
+        for url, image in existing:
+            item = by_url.pop(url, None)
+            if item and not article_image({"image": image}):
+                repair.append(item)
+        # Repair older briefs too, even after they roll out of publisher RSS.
+        # Keep HTTP work outside the database session and never summarize twice.
+        from src.database.models import VerifiedNews
+        with SessionLocal() as db:
+            recent = db.query(RawNews.url, RawNews.url_to_image).join(VerifiedNews).filter(
+                VerifiedNews.category == "AI Tech", VerifiedNews.archived_at.is_(None),
+                VerifiedNews.is_fake.is_not(True)
+            ).order_by(VerifiedNews.published_at.desc(), VerifiedNews.id.desc()).limit(40).all()
+        pending = {item["url"] for item in repair}
+        for url, image in recent:
+            if url and url not in pending and not article_image({"image": image}):
+                repair.append({"url": url})
+        unique = list(by_url.values())
+        enrich_publisher_images(unique + repair, "image_url", limit=16)
+        updates = {item["url"]: item["image_url"] for item in repair if item.get("image_url")}
+        if updates:
+            with SessionLocal() as db:
+                for row in db.query(RawNews).filter(RawNews.url.in_(list(updates))):
+                    if not article_image({"image": row.url_to_image}):
+                        row.url_to_image = updates[row.url]
+                db.commit()
         if not unique:
             logger.info("🤖 No new AI articles to save.")
             return 0
@@ -165,14 +197,15 @@ class AiTechCollector:
 
     # ─── RSS Feeds ──────────────────────────────────────────────────────────
     def _fetch_rss_feeds(self) -> List[Dict]:
-        import concurrent.futures, socket
+        import concurrent.futures
         all_articles = []
         cutoff = datetime.utcnow() - timedelta(hours=48)
 
         def _fetch_one(source_id, feed_url):
             try:
-                socket.setdefaulttimeout(12)
-                feed = feedparser.parse(feed_url)
+                response = requests.get(feed_url, timeout=(3, 8))
+                response.raise_for_status()
+                feed = feedparser.parse(response.content)
                 articles = []
                 for entry in feed.entries:
                     published_at = self._parse_rss_date(entry)
@@ -568,24 +601,28 @@ Do not include any other text."""
                         api_key=key,
                         base_url="https://api.groq.com/openai/v1"
                     )
-                    model = "llama-3.1-8b-instant"
+                    model = settings.GROQ_CHAT_MODEL
                 else:
                     client = openai.AsyncOpenAI(api_key=key)
                     model = "gpt-4o-mini"
 
-                response = await asyncio.wait_for(
-                    client.chat.completions.create(
-                        model=model,
-                        messages=[{"role": "user", "content": prompt}],
-                        max_tokens=400,
-                        temperature=0.3,
-                    ),
-                    timeout=30.0
-                )
-                raw = response.choices[0].message.content.strip()
-                bullets = json.loads(analyzer._clean_llm_json(raw))
-                if isinstance(bullets, list) and all(isinstance(b, str) for b in bullets):
-                    return bullets
+                try:
+                    response = await asyncio.wait_for(
+                        client.chat.completions.create(
+                            model=model,
+                            messages=[{"role": "user", "content": prompt}],
+                            max_completion_tokens=1600,
+                            **({"reasoning_effort": "low"} if model.startswith("openai/gpt-oss-") else {}),
+                            temperature=0.3,
+                        ),
+                        timeout=30.0
+                    )
+                    raw = response.choices[0].message.content.strip()
+                    bullets = json.loads(analyzer._clean_llm_json(raw))
+                    if isinstance(bullets, list) and all(isinstance(b, str) for b in bullets):
+                        return bullets
+                finally:
+                    await client.close()
         except Exception as e:
             logger.warning(f"LLM summarize failed for '{title[:50]}': {e}")
 
@@ -705,32 +742,14 @@ Do not include any other text."""
                 "IST": 19800, "GMT": 0, "UTC": 0,
             })
             if dt.tzinfo:
-                dt = dt.replace(tzinfo=None)
+                dt = dt.astimezone(timezone.utc).replace(tzinfo=None)
             return dt
         except Exception:
             return None
 
-    def _extract_rss_image(self, entry) -> Optional[str]:
-        if "media_content" in entry:
-            for m in entry.media_content:
-                if m.get("type", "").startswith("image") or m.get("medium") == "image":
-                    return m.get("url")
-        if "media_thumbnail" in entry:
-            return entry.media_thumbnail[0].get("url")
-        if "links" in entry:
-            for link in entry.links:
-                if link.get("rel") == "enclosure" and link.get("type", "").startswith("image"):
-                    return link.get("href")
-        summary = entry.get("summary", "") or ""
-        if '<img' in summary:
-            try:
-                start = summary.find('src="') + 5
-                end = summary.find('"', start)
-                if start > 4 and end > start:
-                    return summary[start:end]
-            except Exception:
-                pass
-        return None
+    def _extract_rss_image(self, entry):
+        from src.collectors.feed_images import feed_image
+        return feed_image(entry)
 
 
 if __name__ == "__main__":

@@ -1,0 +1,30 @@
+# Isolated, throwaway test project only. No published ports or external routes.
+services:
+  driver:
+    profiles: ["checks"]
+    image: uniarc-local:split-test
+    environment:
+      DATABASE_URL: postgresql://postgres:${UNIARC_DB_PASSWORD:?provide a hex password}@postgres/uniarc
+      REDIS_URL: redis://redis:6379/0
+      PYTHON_DOTENV_DISABLED: "1"
+      UNIARC_ISOLATED_TEST: "1"
+      TEST_SECRET: ${TEST_SECRET:?ephemeral secret required}
+    command: ["python", "-u", "-W", "ignore", "stage_cycle.py"]
+  web:
+    image: uniarc-local:split-test
+    ports: !reset []
+    environment:
+      TEST_SECRET: ${TEST_SECRET:?ephemeral secret required}
+      UNIARC_ISOLATED_TEST: '1'
+      DISABLE_SBERT: 'true'
+    command: ["python", "-m", "uvicorn", "stage_web:app", "--host", "0.0.0.0", "--port", "8000", "--workers", "3", "--backlog", "4096", "--timeout-keep-alive", "30", "--no-access-log"]
+  scheduler:
+    image: uniarc-local:split-test
+    environment:
+      UNIARC_ISOLATED_TEST: '1'
+      DISABLE_SBERT: 'true'
+    command: ["python", "stage_scheduler.py", "scheduler"]
+    restart: "no"
+networks:
+  default:
+    internal: true

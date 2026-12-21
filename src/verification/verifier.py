@@ -1,3 +1,4 @@
+from urllib.parse import urlsplit
 import logging
 import os
 import time
@@ -116,8 +117,13 @@ class VerificationEngine:
             lookup_id = source_id.split('-')[0] if '-' in source_id else source_id
             score = self.credibility_map.get(lookup_id, self.credibility_map.get(source_id, self.credibility_map["generic"]))
             
-            # Boost score for government/reputable domains
-            if article.url and ("gov" in article.url or "edu" in article.url):
+            # Judge the actual host, keeping official suffixes specific.
+            try:
+                url = urlsplit(article.url or "")
+                host = (url.hostname or "").lower().rstrip(".") if url.scheme in ("http", "https") else ""
+            except ValueError:
+                host = ""
+            if host.endswith((".gov", ".gov.in", ".gov.uk", ".gov.au", ".edu", ".edu.in", ".edu.au", ".ac.uk")):
                 score = 1.0
             
             article.verification_score = score

@@ -35,7 +35,8 @@ GNEWS_API_KEY_2 = os.getenv("GNEWS_API_KEY_2")
 
 # 1. OpenAI Pool (Up to 20 Keys for High-Performance Translation & Analysis)
 OPENAI_API_KEYS = list(filter(None, [
-    os.getenv(f"OPENAI_KEY_{i}") for i in range(1, 21)
+    os.getenv("OPENAI_API_KEY"),
+    *[os.getenv(f"OPENAI_KEY_{i}") for i in range(1, 21)]
 ]))
 # Deduplicate
 OPENAI_API_KEYS = list(dict.fromkeys(OPENAI_API_KEYS))
@@ -43,11 +44,14 @@ OPENAI_API_KEY = OPENAI_API_KEYS[0] if OPENAI_API_KEYS else None
 
 # 2. Groq Pool (Up to 15 Keys for High-Performance Fallback)
 GROQ_API_KEYS = list(filter(None, [
-    os.getenv(f"GROQ_KEY_{i}") for i in range(1, 16)
+    os.getenv("GROQ_API_KEY"),
+    *[os.getenv(f"GROQ_KEY_{i}") for i in range(1, 16)]
 ]))
 # Deduplicate
 GROQ_API_KEYS = list(dict.fromkeys(GROQ_API_KEYS))
 GROQ_API_KEY = GROQ_API_KEYS[0] if GROQ_API_KEYS else None
+GROQ_CHAT_MODEL = os.getenv("GROQ_CHAT_MODEL") or "openai/gpt-oss-120b"
+GROQ_TRANSLATION_MODEL = os.getenv("GROQ_TRANSLATION_MODEL") or GROQ_CHAT_MODEL
 
 # Explicit Premium Exports for Targeting
 OPENAI_KEY_1 = os.getenv("OPENAI_KEY_1")
@@ -82,7 +86,9 @@ GROQ_KEY_TAMIL = GROQ_API_KEY
 GROQ_KEY_CRYSTAL_BALL = GROQ_API_KEY
 
 # Translation Keys mapped to OpenAI pool
-TRANSLATION_KEYS = OPENAI_API_KEYS
+TRANSLATION_KEYS = list(dict.fromkeys(filter(None, [
+    *OPENAI_API_KEYS, *[os.getenv(f"TRANSLATION_OPENAI_KEY_{i}") for i in range(1, 21)]
+])))
 
 
 # Firebase Config
@@ -95,7 +101,9 @@ FIREBASE_APP_ID = os.getenv("FIREBASE_APP_ID")
 
 # Database Configuration
 _env_db_url = os.getenv("DATABASE_URL", "")
-if _env_db_url.startswith("sqlite:///"):
+if _env_db_url == "sqlite:///:memory:":
+    DATABASE_URL = _env_db_url
+elif _env_db_url.startswith("sqlite:///"):
     _db_path_part = _env_db_url.replace("sqlite:///", "")
     if not os.path.isabs(_db_path_part):
         # Strip common prefixes that might cause double-joining
@@ -116,14 +124,10 @@ elif _env_db_url.startswith("postgresql://") or _env_db_url.startswith("postgres
 else:
     # Use default
     _default_db = (DATA_DIR / "news.db").resolve().absolute()
-    DATABASE_URL = os.getenv("DATABASE_URL", f"sqlite:///{_default_db.as_posix()}")
+    DATABASE_URL = _env_db_url or f"sqlite:///{_default_db.as_posix()}"
 
-# Log Active Database (Safe Diagnostic)
-_log_url = DATABASE_URL
-if "@" in _log_url:
-    _log_url = f"{_log_url.split('://')[0]}://****@{_log_url.split('@')[-1]}"
-print(f"[BOOT] DATA_DIR: {DATA_DIR.resolve().absolute()}")
-print(f"[BOOT] DATABASE: {_log_url}")
+# Log the configured database driver without connection details.
+print(f"[BOOT] DATABASE DRIVER: {DATABASE_URL.partition(':')[0]}")
 
 VECTOR_DB_PATH = DATA_DIR / "vector_store.index"
 
@@ -148,16 +152,10 @@ SIMILARITY_THRESHOLD = 0.85
 NEWSDATA_STUDENT_API_KEY = os.getenv("NEWSDATA_STUDENT_API_KEY")
 
 # Admin Credentials — MUST be set via environment variables (no insecure defaults)
-ADMIN_EMAIL = os.getenv("ADMIN_EMAIL", "admin@uniintel.com")
-ADMIN_PASSWORD = os.getenv("ADMIN_PASSWORD")  # No default - must be set in .env
-if not ADMIN_PASSWORD:
-    import secrets
-    ADMIN_PASSWORD = secrets.token_hex(16)  # Generate random password if not set
-    import sys
-    print(f"[WARNING] ADMIN_PASSWORD not set in .env! Generated temporary password: {ADMIN_PASSWORD}", file=sys.stderr)
-
-# Admin JWT Secret — generates a random one if not set, but should be fixed in production
-ADMIN_JWT_SECRET = os.getenv("ADMIN_JWT_SECRET", secrets.token_hex(32) if 'secrets' in dir() else "change_me_in_env")
+ADMIN_EMAIL = os.getenv("ADMIN_EMAIL")
+ADMIN_PASSWORD = os.getenv("ADMIN_PASSWORD")
+ADMIN_JWT_SECRET = os.getenv("ADMIN_JWT_SECRET") or os.getenv("ADMIN_SECRET_TOKEN")
+OTP_HASH_SECRET = os.getenv("OTP_HASH_SECRET") or os.getenv("TWILIO_AUTH_TOKEN") or ADMIN_JWT_SECRET
 
 # Redis Configuration
 REDIS_URL = os.getenv("REDIS_URL", "")

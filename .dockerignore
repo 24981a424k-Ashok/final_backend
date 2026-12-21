@@ -1,0 +1,14 @@
+**/.env
+**/.env.*
+**/.git
+**/__pycache__
+**/*.pyc
+**/*.log
+**/*.db
+**/*.sqlite*
+**/service-account*.json
+**/*firebase*adminsdk*.json
+**/data
+**/.venv
+**/node_modules
+**/scratch

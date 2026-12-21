@@ -140,7 +140,7 @@ def verify_token(id_token: str):
 
             # Verify with the app instance
             # Perfection: Add 5 seconds of clock skew tolerance to prevent "Token used too early" warnings
-            return auth.verify_id_token(id_token, app=_firebase_app, clock_skew_seconds=5)
+            return auth.verify_id_token(id_token, app=_firebase_app, clock_skew_seconds=5, check_revoked=True)
         except Exception as e:
             err_msg = str(e)
             if "Token used too early" in err_msg:
