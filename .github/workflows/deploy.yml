@@ -1,52 +1,77 @@
 name: Deploy UNIARC Backend
 
 on:
-  push:
-    branches:
-      - main
+  workflow_dispatch:
+    inputs:
+      commit_sha:
+        description: Full 40-character SHA of the approved main commit
+        required: true
+        type: string
+      confirmation:
+        description: Type DEPLOY to confirm production deployment
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: uniarc-production
+  cancel-in-progress: false
 
 jobs:
   deploy:
+    if: github.ref == 'refs/heads/main' && inputs.confirmation == 'DEPLOY' && inputs.commit_sha == github.sha
     runs-on: ubuntu-latest
-
+    timeout-minutes: 15
     steps:
-      - name: Deploy to VPS
-        uses: appleboy/ssh-action@v1.2.2
+      - name: Check exact approval before accessing the server
+        env:
+          APPROVED_SHA: ${{ inputs.commit_sha }}
+          CONFIRMATION: ${{ inputs.confirmation }}
+        run: |
+          test "$GITHUB_REF" = refs/heads/main
+          test "$CONFIRMATION" = DEPLOY
+          test "$APPROVED_SHA" = "$GITHUB_SHA"
+
+      - name: Deploy approved revision to a prepared split installation
+        uses: appleboy/ssh-action@2ead5e36573f08b82fbfce1504f1a4b05a647c6f # v1.2.2
+        env:
+          TARGET_SHA: ${{ github.sha }}
         with:
           host: ${{ secrets.HOST }}
           username: ${{ secrets.USERNAME }}
           key: ${{ secrets.SSH_PRIVATE_KEY }}
-
+          envs: TARGET_SHA
           script: |
-            set -e
-
-            echo "===== Deploying UNIARC Backend ====="
-
+            set -eu
             cd /home/reddy/projects/final_backend
+            test "$(git branch --show-current)" = main
+            git diff --quiet HEAD --
+            git fetch origin refs/heads/main
+            test "$(git rev-parse FETCH_HEAD)" = "$TARGET_SHA"
+            git merge-base --is-ancestor HEAD "$TARGET_SHA"
 
-            echo "Updating repository..."
-            git fetch origin
-            git reset --hard origin/main
+            # Initial cutover and dependency preparation require a separate maintenance step.
+            systemctl is-active --quiet uniarc.service
+            systemctl is-active --quiet uniarc-scheduler.service
+            test "$(redis-cli -h 127.0.0.1 ping)" = PONG
+            git diff --exit-code --quiet HEAD "$TARGET_SHA" -- 'requirements*.txt' pyproject.toml
+            git merge --ff-only "$TARGET_SHA"
+            test "$(git rev-parse HEAD)" = "$TARGET_SHA"
+            sudo -n /usr/bin/systemctl restart uniarc-scheduler
+            sudo -n /usr/bin/systemctl restart uniarc
 
-            echo "Activating virtual environment..."
-            source venv/bin/activate
-
-            echo "Upgrading pip..."
-            python -m pip install --upgrade pip
-
-            echo "Installing dependencies..."
-            pip install -r requirements.txt \
-              --extra-index-url https://download.pytorch.org/whl/cpu
-
-            echo "Restarting backend..."
-            sudo /usr/bin/systemctl restart uniarc
-
-            sleep 5
-
-            echo "Checking backend status..."
-            sudo /usr/bin/systemctl status uniarc
-
-            echo "Running health check..."
-            curl -f https://api.uniarc.online/api/v2/system/health
-
-            echo "Deployment completed successfully."
+            for attempt in $(seq 1 30); do
+              if systemctl is-active --quiet uniarc.service &&
+                 systemctl is-active --quiet uniarc-scheduler.service &&
+                 curl -fsS --max-time 4 http://127.0.0.1:8000/api/v2/system/health |
+                 python3 -c 'import json,sys; h=json.load(sys.stdin); sys.exit(h.get("status")!="online" or h.get("database",{}).get("status")!="Connected")'
+              then
+                echo "Verified deployed revision $TARGET_SHA"
+                exit 0
+              fi
+              sleep 3
+            done
+            echo "Health checks failed. Inspect both units and follow the rollback plan." >&2
+            exit 1
