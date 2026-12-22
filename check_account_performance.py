@@ -1,5 +1,6 @@
 """Offline mobile retention regression. Run python -B check_account_performance.py."""
 import asyncio
+import json
 import os
 from datetime import datetime
 from pathlib import Path
@@ -121,6 +122,49 @@ def check(directory):
                 db.commit()
             assert request('GET', status_path)['phone'] is None
             print('PASS account status batching, first login, date and phone isolation')
+            from src.database.models import Folder
+            from src.delivery.user_retention import (save_article, SaveRequest, _save_batches,
+                                                     get_saved_articles_alias)
+            from fastapi import HTTPException
+            with SessionLocal() as db:
+                a = db.query(User).filter_by(firebase_uid='reader-a').one()
+                db.add(Folder(id=88, user_id=a.id, name='Private'))
+                story = db.get(VerifiedNews, 31)
+                story.raw_news.url_to_image = None
+                story.analysis = {'image_url': 'https://example.invalid/fallback.jpg'}
+                db.commit()
+
+            async def saves():
+                concurrent = [save_article(SaveRequest(article_id='1'), 'fresh') for _ in range(80)]
+                outcomes = await asyncio.gather(*concurrent,
+                    save_article(SaveRequest(news_id=31, folder_id=88), 'reader-a'),
+                    save_article(SaveRequest(news_id=2, folder_id=88), 'reader-b'),
+                    save_article(SaveRequest(news_id=99999), 'reader-b'),
+                    return_exceptions=True)
+                assert sum(r['status'] == 'success' for r in outcomes[:80]) == 1
+                assert sum(r['status'] == 'already_saved' for r in outcomes[:80]) == 79
+                assert outcomes[80]['status'] == 'success'
+                assert all(isinstance(r, HTTPException) and r.status_code == 404 for r in outcomes[81:])
+                reads.clear()
+                results = await asyncio.gather(*(get_saved_articles_alias(uid)
+                    for uid in ['reader-a', 'reader-b', 'fresh', 'empty'] * 6))
+                assert len(reads) == 1
+                expected = [set(range(1, 32)), {31}, {1}, set()]
+                for i, response in enumerate(results):
+                    assert response.headers['cache-control'] == 'private, no-store'
+                    entries = json.loads(response.body)['articles']
+                    assert {entry['id'] for entry in entries} == expected[i % 4]
+                    assert len(entries) == len(expected[i % 4])
+                    if i % 4 == 1:
+                        assert entries[0]['image_url'].endswith('/fallback.jpg')
+                assert not _save_batches
+
+            asyncio.run(saves())
+            request('POST', '/api/v2/retention/save', body={'article_id': 'broken'}, status=422)
+            request('GET', '/api/v2/retention/saved/reader-b', status=403)
+            request('DELETE', '/api/retention/saved/fresh', 'fresh', {'article_id': '1'})
+            assert request('GET', saved, 'fresh')['articles'] == []
+            print('PASS concurrent saves, private lists, image fallback, folder validation and deletion')
             with SessionLocal() as db:
                 db.add(SystemConfig(config_key='maintenance_mode', config_value='true'))
                 db.commit()
@@ -128,7 +172,7 @@ def check(directory):
             with SessionLocal() as db:
                 db.query(SystemConfig).filter_by(config_key='maintenance_mode').one().config_value = 'false'
                 db.commit()
-            assert len(request('GET', saved)['articles']) == 30
+            assert len(request('GET', saved)['articles']) == 31
             print('PASS mobile aliases, bounded SELECTs, private accounts, repeat writes, migrations and maintenance')
     finally:
         client.close()

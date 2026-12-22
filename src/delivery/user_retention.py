@@ -7,7 +7,7 @@ from sqlalchemy import String, cast, func
 from sqlalchemy.exc import IntegrityError
 from typing import Literal
 from urllib.parse import urlsplit
-from sqlalchemy.orm import Session, joinedload
+from sqlalchemy.orm import Session
 from src.database.models import RawNews, SessionLocal, User, Folder, SavedArticle, ReadHistory, VerifiedNews, TopicTracking
 from pydantic import BaseModel, Field
 from typing import List, Optional
@@ -22,7 +22,8 @@ from src.delivery.admin_auth import verify_admin
 from src.delivery.notification_destinations import notification_phone, save_notification_phone
 from src.delivery.reader_auth import ReaderUID, check_reader_uid
 from src.database.locking import transaction_lock
-from src.database.models import ArticleReport, PushRegistration
+from src.database.models import ArticleReport, PushRegistration, resolve_article_image
+from fastapi.responses import JSONResponse
 
 def get_db():
     db = SessionLocal()
@@ -151,55 +152,97 @@ class HistoryRequest(BaseModel):
 class DeleteSaveRequest(BaseModel):
     article_id: Optional[str] = None
 
+_save_batches = {}
+
+
+async def _run_save_batch(key, requests, handler):
+    try:
+        await asyncio.sleep(0.012)
+    finally:
+        if _save_batches.get(key, (None,))[0] is requests:
+            del _save_batches[key]
+    return await asyncio.to_thread(handler, tuple(requests))
+
+
+async def _submit_save_request(handler, item):
+    # Partition reads and writes. Results are indexed by request, never cached.
+    loop = asyncio.get_running_loop()
+    key = (loop, handler)
+    batch = _save_batches.get(key)
+    if batch is None or len(batch[0]) >= 32:
+        requests = []
+        batch = (requests, loop.create_task(_run_save_batch(key, requests, handler)))
+        _save_batches[key] = batch
+    index = len(batch[0])
+    batch[0].append(item)
+    results = await asyncio.shield(batch[1])
+    return results[index]
+
+
+def _write_saves(items):
+    with _account_slots, SessionLocal() as db, db.begin():
+        if db.get_bind().dialect.name == "sqlite":
+            db.connection().exec_driver_sql("BEGIN IMMEDIATE")
+        uids = sorted({uid for uid, _, _ in items})
+        # Lock in a consistent order so concurrent workers cannot both save a story.
+        query = db.query(User.firebase_uid, User.id).order_by(User.id).with_for_update()
+        owners = dict(query.filter(User.firebase_uid.in_(uids)).all())
+        missing = [uid for uid in uids if uid not in owners]
+        if missing:
+            if db.get_bind().dialect.name == "postgresql":
+                from sqlalchemy.dialects.postgresql import insert
+            else:
+                from sqlalchemy.dialects.sqlite import insert
+            db.execute(insert(User.__table__).values(
+                [{"firebase_uid": uid} for uid in missing]
+            ).on_conflict_do_nothing(index_elements=["firebase_uid"]))
+            owners.update(query.filter(User.firebase_uid.in_(missing)).all())
+
+        ids = {story for _, story, _ in items}
+        stories = {row.id for row in db.query(VerifiedNews.id).filter(
+            VerifiedNews.id.in_(ids)).with_for_update(read=True, key_share=True)}
+        folders = {folder for _, _, folder in items if folder is not None}
+        allowed = dict(db.query(Folder.id, Folder.user_id).filter(
+            Folder.id.in_(folders)).with_for_update(read=True).all()) if folders else {}
+        existing = set(db.query(SavedArticle.user_id, SavedArticle.news_id).filter(
+            SavedArticle.user_id.in_(list(owners.values())), SavedArticle.news_id.in_(ids)))
+        writes, outcomes = [], []
+        for uid, story, folder in items:
+            owner = owners[uid]
+            if folder is not None and allowed.get(folder) != owner:
+                outcomes.append("Folder not found")
+            elif story not in stories:
+                outcomes.append("This article is no longer available for syncing.")
+            elif (owner, story) in existing:
+                outcomes.append("already_saved")
+            else:
+                existing.add((owner, story))
+                writes.append(dict(user_id=owner, news_id=story, folder_id=folder))
+                outcomes.append("success")
+        if writes:
+            db.execute(SavedArticle.__table__.insert(), writes)
+        return outcomes
+
+
 @router.post("/save")
 @router_legacy.post("/save")
-def save_article(payload: SaveRequest, reader_uid: ReaderUID):
-    with _account_slots, SessionLocal() as db:
-        check_reader_uid(reader_uid, payload.firebase_uid)
-        user = db.query(User).filter_by(firebase_uid=reader_uid).first()
-        if not user:
-            user = User(firebase_uid=reader_uid)
-            db.add(user)
-            db.commit()
-            db.refresh(user)
+async def save_article(payload: SaveRequest, reader_uid: ReaderUID):
+    check_reader_uid(reader_uid, payload.firebase_uid)
+    try:
+        story = payload.news_id if payload.news_id is not None else int(payload.article_id or "")
+    except ValueError:
+        raise HTTPException(status_code=422, detail="A valid article ID is required.")
+    if not 0 < story <= 2147483647:
+        raise HTTPException(status_code=422, detail="A valid article ID is required.")
+    if payload.folder_id is not None and not 0 < payload.folder_id <= 2147483647:
+        raise HTTPException(status_code=404, detail="Folder not found")
+    result = await _submit_save_request(_write_saves, (reader_uid, story, payload.folder_id))
+    if result == "already_saved":
+        return {"status": result, "message": "Article already in saves"}
+    if result != "success":
+        raise HTTPException(status_code=404, detail=result)
+    return {"status": "success", "message": "Article saved"}
 
-        news_id = payload.news_id
-        if news_id is None and payload.article_id:
-            try:
-                news_id = int(payload.article_id)
-            except Exception as e:
-                raise HTTPException(status_code=422, detail=f"Invalid article_id: {e}")
-
-        if news_id is None:
-            raise HTTPException(status_code=422, detail="Either news_id or article_id is required")
-
-        if payload.folder_id is not None and not db.query(Folder.id).filter_by(
-            id=payload.folder_id, user_id=user.id
-        ).first():
-            raise HTTPException(status_code=404, detail="Folder not found")
-
-        if not 0 < news_id <= 2147483647:
-            raise HTTPException(status_code=422, detail="A valid article ID is required.")
-        if not db.query(VerifiedNews.id).filter_by(id=news_id).first():
-            raise HTTPException(status_code=404, detail="This article is no longer available for syncing.")
-
-        # Check if already saved
-        existing = db.query(SavedArticle.id).filter(
-            SavedArticle.user_id == user.id,
-            SavedArticle.news_id == news_id
-        ).first()
-
-        if existing:
-            return {"status": "already_saved", "message": "Article already in saves"}
-
-        save_entry = SavedArticle(
-            user_id=user.id,
-            news_id=news_id,
-            folder_id=payload.folder_id
-        )
-        db.add(save_entry)
-        db.commit()
-        return {"status": "success", "message": "Article saved"}
 
 @router.post("/history")
 @router_legacy.post("/history")
@@ -263,44 +306,49 @@ def track_history(payload: HistoryRequest, reader_uid: ReaderUID):
         return {"status": "success", "message": "History tracked", "streak": streak}
 
 @router.get("/saved/{firebase_uid}")
-def get_saved_articles(firebase_uid: str, reader_uid: ReaderUID):
-    with _account_slots, SessionLocal() as db:
-        check_reader_uid(reader_uid, firebase_uid)
-        return _fetch_saves(reader_uid, db)
+async def get_saved_articles(firebase_uid: str, reader_uid: ReaderUID):
+    check_reader_uid(reader_uid, firebase_uid)
+    return await _submit_save_request(_read_saves, reader_uid)
+
 
 @router.get("/saved-articles")
 @router_legacy.get("/saved-articles")
-def get_saved_articles_alias(reader_uid: ReaderUID, uid: str | None = None):
-    with _account_slots, SessionLocal() as db:
-        check_reader_uid(reader_uid, uid)
-        return _fetch_saves(reader_uid, db)
+async def get_saved_articles_alias(reader_uid: ReaderUID, uid: str | None = None):
+    check_reader_uid(reader_uid, uid)
+    return await _submit_save_request(_read_saves, reader_uid)
 
-def _fetch_saves(firebase_uid: str, db: Session):
-    saves = db.query(SavedArticle).join(User, SavedArticle.user_id == User.id).options(
-        joinedload(SavedArticle.news).load_only(
-            VerifiedNews.id, VerifiedNews.title, VerifiedNews.category, VerifiedNews.summary_bullets,
-            VerifiedNews.why_it_matters, VerifiedNews.analysis
-        ).joinedload(VerifiedNews.raw_news).load_only(
-            RawNews.source_name, RawNews.url, RawNews.url_to_image, RawNews.description, RawNews.content
-        )
-    ).filter(User.firebase_uid == firebase_uid).all()
-    result = []
-    for s in saves:
-        news = s.news
-        if not news:
-            continue
-        result.append({
-            "id": news.id,
-            "title": news.title,
-            "source": news.raw_news.source_name if news.raw_news else "Unknown",
-            "category": news.category,
-            "image_url": news.image_url,
-            "bullets": news.summary_bullets or [],
-            "summary": news.why_it_matters,
-            "saved_at": s.saved_at.isoformat(),
-            "url": news.raw_news.url if news.raw_news else "#"
+
+def _read_saves(uids):
+    articles = {uid: [] for uid in uids}
+    with _account_slots, SessionLocal() as db:
+        rows = db.query(
+            User.firebase_uid, SavedArticle.saved_at, VerifiedNews.id, VerifiedNews.title,
+            VerifiedNews.category, VerifiedNews.summary_bullets, VerifiedNews.why_it_matters,
+            VerifiedNews.analysis, RawNews.id.label("source_id"), RawNews.source_name,
+            RawNews.url, RawNews.url_to_image, RawNews.description,
+            func.substr(RawNews.content, 1, 24000).label("excerpt")
+        ).select_from(User).join(SavedArticle, SavedArticle.user_id == User.id).join(
+            VerifiedNews, VerifiedNews.id == SavedArticle.news_id
+        ).outerjoin(RawNews, RawNews.id == VerifiedNews.raw_news_id).filter(
+            User.firebase_uid.in_(list(articles))
+        ).order_by(SavedArticle.saved_at.desc(), SavedArticle.id.desc()).all()
+
+    images = {}
+    for row in rows:
+        if row.id not in images:
+            images[row.id] = resolve_article_image(
+                row.url_to_image, row.analysis, row.url, row.description, row.excerpt)
+        articles[row.firebase_uid].append({
+            "id": row.id, "title": row.title,
+            "source": row.source_name if row.source_id is not None else "Unknown",
+            "category": row.category, "image_url": images[row.id],
+            "bullets": row.summary_bullets or [], "summary": row.why_it_matters,
+            "saved_at": row.saved_at.isoformat() if row.saved_at else None,
+            "url": row.url if row.source_id is not None else "#",
         })
-    return {"status": "success", "articles": result}
+    return [JSONResponse({"status": "success", "articles": articles[uid]},
+                         headers={"Cache-Control": "private, no-store"}) for uid in uids]
+
 
 @router.get("/history/{firebase_uid}")
 def get_history(firebase_uid: str, reader_uid: ReaderUID):

@@ -31,6 +31,17 @@ class RawNews(Base):
     processed = Column(Boolean, default=False)
     country = Column(String, nullable=True, index=True)
 
+def resolve_article_image(primary, analysis, url, description, content):
+    from src.collectors.feed_images import article_image, feed_image
+    image = article_image({"image_url": primary}) if primary else None
+    if not image and isinstance(analysis, dict):
+        image = article_image(analysis)
+    if not image and (url or description or content):
+        image = feed_image({"link": url, "description": description,
+                            "content": (content or "")[:24000]})
+    return image
+
+
 class VerifiedNews(Base):
     __tablename__ = "verified_news"
     __table_args__ = (
@@ -78,19 +89,10 @@ class VerifiedNews(Base):
     @property
     def image_url(self) -> Optional[str]:
         """Backward compatibility for templates and logic expecting image_url attribute."""
-        from src.collectors.feed_images import article_image
-        primary = article_image({"image_url": self.raw_news.url_to_image}) if self.raw_news else None
-        if primary:
-            return primary
-        if isinstance(self.analysis, dict):
-            image = article_image(self.analysis)
-            if image:
-                return image
-        if self.raw_news:
-            from src.collectors.feed_images import feed_image
-            return feed_image({"link": self.raw_news.url, "description": self.raw_news.description,
-                               "content": (self.raw_news.content or "")[:24000]})
-        return None
+        raw = self.raw_news
+        return resolve_article_image(
+            raw.url_to_image if raw else None, self.analysis, raw.url if raw else None,
+            raw.description if raw else None, raw.content if raw else None)
 
     @property
     def url(self) -> str:
