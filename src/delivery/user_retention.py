@@ -1,8 +1,9 @@
+import asyncio
 from threading import BoundedSemaphore
 import hashlib
 import secrets
 from fastapi import APIRouter, Depends, HTTPException, Body
-from sqlalchemy import String, cast
+from sqlalchemy import String, cast, func
 from sqlalchemy.exc import IntegrityError
 from typing import Literal
 from urllib.parse import urlsplit
@@ -35,29 +36,65 @@ def get_db():
 _account_slots = BoundedSemaphore(12)
 
 
-@router.get("/status")
-def get_user_status(reader_uid: ReaderUID, firebase_uid: str | None = None):
+def _status_rows(uids):
+    # A batch shares database round trips only. No account data is cached.
     with _account_slots, SessionLocal() as db:
-        check_reader_uid(reader_uid, firebase_uid)
-        user = db.query(User).filter_by(firebase_uid=reader_uid).first()
-        if not user:
-            # Create user if missing (first login)
-            user = User(firebase_uid=reader_uid)
-            db.add(user)
+        query = db.query(User.id, User.firebase_uid, User.current_streak,
+                         User.verified_login_phone, User.notification_preferences)
+        users = query.filter(User.firebase_uid.in_(uids)).all()
+        missing = sorted(set(uids) - {u.firebase_uid for u in users})
+        if missing:
+            # Multiple workers may receive the same first-login request.
+            if db.get_bind().dialect.name == "postgresql":
+                from sqlalchemy.dialects.postgresql import insert
+            else:
+                from sqlalchemy.dialects.sqlite import insert
+            db.execute(insert(User.__table__).values(
+                [{"firebase_uid": uid} for uid in missing]
+            ).on_conflict_do_nothing(index_elements=["firebase_uid"]))
+            users.extend(query.filter(User.firebase_uid.in_(missing)).all())
             db.commit()
-            db.refresh(user)
 
-        # Calculate history map for calendar
-        dates = db.query(ReadHistory.read_at).filter(ReadHistory.user_id == user.id)
-        history_map = {stamp.date().isoformat(): True for (stamp,) in dates}
-
-        return {
+        histories = {u.id: {} for u in users}
+        dates = db.query(ReadHistory.user_id, func.date(ReadHistory.read_at)).filter(
+            ReadHistory.user_id.in_(list(histories)), ReadHistory.read_at.isnot(None)
+        ).distinct()
+        for user_id, day in dates:
+            histories[user_id][str(day)] = True
+        return {u.firebase_uid: {
             "status": "success",
-            "current_streak": user.current_streak,
-            "best_streak": getattr(user, 'best_streak', user.current_streak),
-            "phone": notification_phone(db, user),
-            "history": history_map
-        }
+            "current_streak": u.current_streak,
+            "best_streak": u.current_streak,
+            "phone": notification_phone(db, u),
+            "history": histories[u.id],
+        } for u in users}
+
+
+_status_batches = {}
+
+
+async def _load_status_batch(loop, uids):
+    try:
+        await asyncio.sleep(0.01)
+    finally:
+        if _status_batches.get(loop, (None,))[0] is uids:
+            del _status_batches[loop]
+    return await asyncio.to_thread(_status_rows, tuple(uids))
+
+
+@router.get("/status")
+async def get_user_status(reader_uid: ReaderUID, firebase_uid: str | None = None):
+    check_reader_uid(reader_uid, firebase_uid)
+    loop = asyncio.get_running_loop()
+    batch = _status_batches.get(loop)
+    if batch is None or len(batch[0]) >= 64:
+        uids = set()
+        batch = (uids, loop.create_task(_load_status_batch(loop, uids)))
+        _status_batches[loop] = batch
+    batch[0].add(reader_uid)
+    statuses = await asyncio.shield(batch[1])
+    return statuses[reader_uid]
+
 
 @router.post("/ping_streak")
 @router_legacy.post("/ping_streak")

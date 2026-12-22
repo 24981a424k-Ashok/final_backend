@@ -1,5 +1,7 @@
 """Offline mobile retention regression. Run python -B check_account_performance.py."""
+import asyncio
 import os
+from datetime import datetime
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from unittest.mock import patch
@@ -70,7 +72,55 @@ def check(directory):
                     request('POST', path, 'reader-b', payload)
             assert [a['id'] for a in request('GET', saved, 'reader-b')['articles']] == [31]
             assert [a['id'] for a in request('GET', history, 'reader-b')] == [31]
-            assert request('GET', '/api/v2/retention/status', 'reader-b')['history']
+            status_path = '/api/v2/retention/status'
+            request('GET', status_path, None, status=401)
+            request('GET', status_path + '?firebase_uid=reader-b', status=403)
+            assert request('GET', status_path, 'reader-b')['history']
+            assert request('GET', status_path, 'new-reader')['history'] == {}
+            streak = '/api/retention/ping_streak'
+            request('POST', streak, 'new-reader', {'firebase_uid': 'reader-b'}, status=403)
+            for _ in range(2):
+                ping = request('POST', streak, 'new-reader', {'firebase_uid': 'new-reader'})
+                assert ping['current_streak'] == 1
+                assert request('GET', status_path, 'new-reader')['current_streak'] == 1
+            with SessionLocal() as db:
+                a = db.query(User).filter_by(firebase_uid='reader-a').one()
+                b = db.query(User).filter_by(firebase_uid='reader-b').one()
+                a.current_streak = 7
+                a.verified_login_phone = '+12025550101'
+                a.notification_preferences = {'smsEnabled': True}
+                db.query(ReadHistory).filter_by(user_id=a.id).update(
+                    {'read_at': datetime(2025, 3, 14, 23, 50)})
+                db.query(ReadHistory).filter_by(user_id=b.id).update(
+                    {'read_at': datetime(2025, 3, 15, 0, 5)})
+                db.commit()
+
+            from src.delivery.user_retention import get_user_status, _status_batches
+
+            async def concurrent_status():
+                reads.clear()
+                results = await asyncio.gather(*(
+                    get_user_status(uid) for uid in ['reader-a', 'reader-b'] * 50))
+                assert len(reads) == 3, len(reads)  # users, distinct dates, one phone
+                for a, b in zip(results[::2], results[1::2]):
+                    assert a['history'] == {'2025-03-14': True}
+                    assert a['current_streak'] == a['best_streak'] == 7
+                    assert a['phone'] == '+12025550101'
+                    assert b['history'] == {'2025-03-15': True}
+                    assert b['phone'] is None and b['current_streak'] == 1
+                group = await asyncio.gather(*(
+                    get_user_status(f'first-{i}') for i in range(130)))
+                assert all(row['history'] == {} for row in group)
+                assert not _status_batches
+
+            asyncio.run(concurrent_status())
+            with SessionLocal() as db:
+                assert db.query(User).filter(User.firebase_uid.like('first-%')).count() == 130
+                a = db.query(User).filter_by(firebase_uid='reader-a').one()
+                a.notification_preferences = {'smsEnabled': False}
+                db.commit()
+            assert request('GET', status_path)['phone'] is None
+            print('PASS account status batching, first login, date and phone isolation')
             with SessionLocal() as db:
                 db.add(SystemConfig(config_key='maintenance_mode', config_value='true'))
                 db.commit()
