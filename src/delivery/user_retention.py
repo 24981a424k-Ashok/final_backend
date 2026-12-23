@@ -152,55 +152,64 @@ class HistoryRequest(BaseModel):
 class DeleteSaveRequest(BaseModel):
     article_id: Optional[str] = None
 
-_save_batches = {}
+_reader_batches = {}
 
 
-async def _run_save_batch(key, requests, handler):
+async def _run_reader_batch(key, requests, handler):
     try:
         await asyncio.sleep(0.012)
     finally:
-        if _save_batches.get(key, (None,))[0] is requests:
-            del _save_batches[key]
+        if _reader_batches.get(key, (None,))[0] is requests:
+            del _reader_batches[key]
     return await asyncio.to_thread(handler, tuple(requests))
 
 
-async def _submit_save_request(handler, item):
+async def _submit_reader_request(handler, item):
     # Partition reads and writes. Results are indexed by request, never cached.
     loop = asyncio.get_running_loop()
     key = (loop, handler)
-    batch = _save_batches.get(key)
+    batch = _reader_batches.get(key)
     if batch is None or len(batch[0]) >= 32:
         requests = []
-        batch = (requests, loop.create_task(_run_save_batch(key, requests, handler)))
-        _save_batches[key] = batch
+        batch = (requests, loop.create_task(_run_reader_batch(key, requests, handler)))
+        _reader_batches[key] = batch
     index = len(batch[0])
     batch[0].append(item)
     results = await asyncio.shield(batch[1])
     return results[index]
 
 
+def _lock_readers(db, uids):
+    # Both saves and history lock readers in the same order across workers.
+    if db.get_bind().dialect.name == "sqlite":
+        db.connection().exec_driver_sql("BEGIN IMMEDIATE")
+    query = db.query(User.firebase_uid, User.id, User.current_streak,
+                     User.last_active_date).order_by(User.id).with_for_update()
+    owners = {r.firebase_uid: r for r in query.filter(User.firebase_uid.in_(uids))}
+    missing = sorted(set(uids) - owners.keys())
+    if missing:
+        if db.get_bind().dialect.name == "postgresql":
+            from sqlalchemy.dialects.postgresql import insert
+        else:
+            from sqlalchemy.dialects.sqlite import insert
+        db.execute(insert(User.__table__).values(
+            [{"firebase_uid": uid} for uid in missing]
+        ).on_conflict_do_nothing(index_elements=["firebase_uid"]))
+        owners.update((r.firebase_uid, r) for r in query.filter(User.firebase_uid.in_(missing)))
+    return owners
+
+
+def _available_stories(db, ids):
+    return {row.id for row in db.query(VerifiedNews.id).filter(
+        VerifiedNews.id.in_(ids)).with_for_update(read=True, key_share=True)}
+
+
 def _write_saves(items):
     with _account_slots, SessionLocal() as db, db.begin():
-        if db.get_bind().dialect.name == "sqlite":
-            db.connection().exec_driver_sql("BEGIN IMMEDIATE")
-        uids = sorted({uid for uid, _, _ in items})
-        # Lock in a consistent order so concurrent workers cannot both save a story.
-        query = db.query(User.firebase_uid, User.id).order_by(User.id).with_for_update()
-        owners = dict(query.filter(User.firebase_uid.in_(uids)).all())
-        missing = [uid for uid in uids if uid not in owners]
-        if missing:
-            if db.get_bind().dialect.name == "postgresql":
-                from sqlalchemy.dialects.postgresql import insert
-            else:
-                from sqlalchemy.dialects.sqlite import insert
-            db.execute(insert(User.__table__).values(
-                [{"firebase_uid": uid} for uid in missing]
-            ).on_conflict_do_nothing(index_elements=["firebase_uid"]))
-            owners.update(query.filter(User.firebase_uid.in_(missing)).all())
-
+        readers = _lock_readers(db, {uid for uid, _, _ in items})
+        owners = {uid: row.id for uid, row in readers.items()}
         ids = {story for _, story, _ in items}
-        stories = {row.id for row in db.query(VerifiedNews.id).filter(
-            VerifiedNews.id.in_(ids)).with_for_update(read=True, key_share=True)}
+        stories = _available_stories(db, ids)
         folders = {folder for _, _, folder in items if folder is not None}
         allowed = dict(db.query(Folder.id, Folder.user_id).filter(
             Folder.id.in_(folders)).with_for_update(read=True).all()) if folders else {}
@@ -236,7 +245,7 @@ async def save_article(payload: SaveRequest, reader_uid: ReaderUID):
         raise HTTPException(status_code=422, detail="A valid article ID is required.")
     if payload.folder_id is not None and not 0 < payload.folder_id <= 2147483647:
         raise HTTPException(status_code=404, detail="Folder not found")
-    result = await _submit_save_request(_write_saves, (reader_uid, story, payload.folder_id))
+    result = await _submit_reader_request(_write_saves, (reader_uid, story, payload.folder_id))
     if result == "already_saved":
         return {"status": result, "message": "Article already in saves"}
     if result != "success":
@@ -244,78 +253,66 @@ async def save_article(payload: SaveRequest, reader_uid: ReaderUID):
     return {"status": "success", "message": "Article saved"}
 
 
+def _write_history(items):
+    with _account_slots, SessionLocal() as db, db.begin():
+        readers = _lock_readers(db, {uid for uid, _ in items})
+        stories = _available_stories(db, {story for _, story in items})
+        now = datetime.utcnow()
+        midnight = now.replace(hour=0, minute=0, second=0, microsecond=0)
+        recorded = set(db.query(ReadHistory.user_id, ReadHistory.news_id).filter(
+            ReadHistory.user_id.in_([r.id for r in readers.values()]),
+            ReadHistory.news_id.in_(stories),
+            ReadHistory.read_at >= midnight,
+            ReadHistory.read_at < midnight + timedelta(days=1)))
+        writes, updates = [], {}
+        for uid, story in items:
+            reader = readers[uid]
+            pair = (reader.id, story)
+            if story not in stories or pair in recorded:
+                continue
+            recorded.add(pair)
+            writes.append(dict(user_id=reader.id, news_id=story, read_at=now))
+            if reader.id in updates:
+                continue
+            last = reader.last_active_date.date() if reader.last_active_date else None
+            streak = reader.current_streak or 0
+            if last != now.date():
+                streak = streak + 1 if last == now.date() - timedelta(days=1) else 1
+            updates[reader.id] = dict(id=reader.id, current_streak=streak, last_active_date=now)
+        if writes:
+            db.execute(ReadHistory.__table__.insert(), writes)
+            db.bulk_update_mappings(User, list(updates.values()))
+        return [updates.get(readers[uid].id, {}).get("current_streak", readers[uid].current_streak or 0)
+                if story in stories else None for uid, story in items]
+
+
 @router.post("/history")
 @router_legacy.post("/history")
-def track_history(payload: HistoryRequest, reader_uid: ReaderUID):
-    with _account_slots, SessionLocal() as db:
-        check_reader_uid(reader_uid, payload.firebase_uid)
-        user = db.query(User).filter_by(firebase_uid=reader_uid).first()
-        if not user:
-            # Lazy creation of user if they exist in Firebase but not in our DB
-            user = User(firebase_uid=reader_uid)
-            db.add(user)
-            db.commit()
-            db.refresh(user)
+async def track_history(payload: HistoryRequest, reader_uid: ReaderUID):
+    check_reader_uid(reader_uid, payload.firebase_uid)
+    try:
+        story = payload.news_id if payload.news_id is not None else int(payload.article_id or "")
+    except ValueError:
+        raise HTTPException(status_code=422, detail="A valid article ID is required.")
+    if not 0 < story <= 2147483647:
+        raise HTTPException(status_code=422, detail="A valid article ID is required.")
+    streak = await _submit_reader_request(_write_history, (reader_uid, story))
+    if streak is None:
+        raise HTTPException(status_code=404, detail="This article is no longer available for syncing.")
+    return {"status": "success", "message": "History tracked", "streak": streak}
 
-        news_id = payload.news_id
-        if news_id is None and payload.article_id:
-            try:
-                news_id = int(payload.article_id)
-            except Exception as e:
-                raise HTTPException(status_code=422, detail=f"Invalid article_id: {e}")
-
-        if news_id is None:
-            raise HTTPException(status_code=422, detail="Either news_id or article_id is required")
-
-        # Track the reading event - but only once per article per day for streak
-        existing_history = db.query(ReadHistory.id).filter(
-            ReadHistory.user_id == user.id,
-            ReadHistory.news_id == news_id,
-            ReadHistory.read_at >= datetime.utcnow().replace(hour=0, minute=0, second=0, microsecond=0)
-        ).first()
-
-        if not existing_history:
-            history_entry = ReadHistory(
-                user_id=user.id,
-                news_id=news_id
-            )
-            db.add(history_entry)
-
-            # --- STREAK LOGIC ---
-            today = datetime.utcnow().date()
-            last_active = user.last_active_date.date() if user.last_active_date else None
-
-            if not last_active:
-                 user.current_streak = 1
-            elif last_active == today:
-                 # Already active today, streak stays
-                 pass
-            elif last_active == today - timedelta(days=1):
-                 # Consecutive day, increment streak
-                 user.current_streak += 1
-                 logger.info(f"Streak Increased! User {user.id} now on {user.current_streak} days.")
-            else:
-                 # Streak broken, reset
-                 user.current_streak = 1
-                 logger.info(f"Streak Broken. User {user.id} reset to 1.")
-
-            user.last_active_date = datetime.utcnow()
-
-        streak = user.current_streak
-        db.commit()
-        return {"status": "success", "message": "History tracked", "streak": streak}
 
 @router.get("/saved/{firebase_uid}")
 async def get_saved_articles(firebase_uid: str, reader_uid: ReaderUID):
     check_reader_uid(reader_uid, firebase_uid)
-    return await _submit_save_request(_read_saves, reader_uid)
+    return await _submit_reader_request(_read_saves, reader_uid)
 
 
 @router.get("/saved-articles")
 @router_legacy.get("/saved-articles")
 async def get_saved_articles_alias(reader_uid: ReaderUID, uid: str | None = None):
     check_reader_uid(reader_uid, uid)
-    return await _submit_save_request(_read_saves, reader_uid)
+    return await _submit_reader_request(_read_saves, reader_uid)
 
 
 def _read_saves(uids):

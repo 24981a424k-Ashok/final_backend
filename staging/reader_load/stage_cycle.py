@@ -66,6 +66,7 @@ async def soak(duration):
     final_seen=set()
     final_times=[]
     active=[0]*1000
+    observed=set()
     old=[0]*1000
     ready=asyncio.Event()
     t=clock()
@@ -97,7 +98,7 @@ async def soak(duration):
                     assert cycle==latest,(cycle,latest)
                 elif cycle:
                     if cycle==initial:old[i]+=1
-                    elif begin<t+duration-45:raise ValueError("early-cycle")
+                    else:observed.add(cycle)
                 elapsed=clock()-begin
                 if k in (7,8) and elapsed>=10:slow[k]+=1
                 series[k].append(elapsed)
@@ -121,8 +122,12 @@ async def soak(duration):
             await query(k,read if k in (9,10) else saved)
             j+=1
             await asyncio.sleep(min(rng.uniform(4,9),max(0,t+duration-clock())))
+        # Publication can take longer than the server's idle timeout.
+        # Measure reconnection and both reads. Do not retry failures.
+        pair[1].close()
         await ready.wait()
         start=clock()
+        pair=await asyncio.open_connection("web",8000)
         if await query(1,saved,True) and await query(0,saved,True):
             final_seen.add(i)
             final_times.append(clock()-start)
@@ -138,5 +143,8 @@ async def soak(duration):
     print('RESULT',round(clock()-t,2),'readers',len(final_seen),'old',sum(bool(x) for x in old),'each',min(active),max(active),'rollover',stats(final_times),'errors',bad)
     for k,a in enumerate(series):print(k,stats(a))
     print('ALL',stats([s for bucket in series for s in bucket]),flush=True)
+    # A warm scheduler can publish sooner than its initial cold start.
+    # Check the actual published identifier instead of guessing from client time.
+    assert observed <= {latest}, observed
     assert len(final_seen)==1000 and not bad and not slow and latest!=initial and min(old)>0
 asyncio.run(soak(900))

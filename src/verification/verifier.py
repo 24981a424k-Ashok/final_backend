@@ -5,7 +5,7 @@ import time
 from typing import List, Set
 from datetime import datetime, timedelta
 from sqlalchemy.orm import Session
-from sqlalchemy import or_
+from sqlalchemy import or_, func
 
 from src.database.models import RawNews, VerifiedNews
 from src.config.settings import MIN_CREDIBILITY_SCORE
@@ -32,6 +32,30 @@ def _check_sbert():
 
 # Global cache for the transformer model to avoid redundant loading
 _CACHED_MODEL = None
+# One generation per scheduler process. Only retain vectors for current texts.
+_EMBEDDING_LIMIT = 8192
+_previous_embeddings = (None, {})
+
+
+def _recent_embeddings(model, texts):
+    import torch
+    global _previous_embeddings
+    previous_model, cached = _previous_embeddings
+    if previous_model is not model:
+        cached = {}
+    missing = list(dict.fromkeys(text for text in texts if text not in cached))
+    fresh = {}
+    if missing:
+        vectors = model.encode(missing, convert_to_tensor=True)
+        fresh = dict(zip(missing, vectors, strict=True))
+    # Always preserve the database order and duplicate positions. A title or
+    # excerpt edit changes the key, so the old vector cannot mask new content.
+    result = torch.stack([cached[t] if t in cached else fresh[t] for t in texts])
+    # A tensor slice would otherwise keep an arbitrarily large batch alive.
+    retained = result[:_EMBEDDING_LIMIT].detach().clone()
+    _previous_embeddings = (model, dict(zip(texts[:_EMBEDDING_LIMIT], retained)))
+    return result
+
 
 class VerificationEngine:
     def __init__(self, use_strict_mode: bool = False):
@@ -91,20 +115,15 @@ class VerificationEngine:
         """
         verified_count = 0
         
-        # Cache existing verified titles/embeddings from the last 2 days to compare
-        # (For SBERT, we would ideally compute embeddings for all and do matrix search, 
-        # but for this batch size, loop is okay or we can encode verified list once)
         cutoff = datetime.utcnow() - timedelta(days=2)
-        existing_news = session.query(VerifiedNews).filter(VerifiedNews.published_at >= cutoff).all()
-        
-        # Simple text cache for Jaccard/exact match as fallback
-        existing_titles = [n.title for n in existing_news]
+        existing_news = session.query(
+            VerifiedNews.title, func.substr(VerifiedNews.content, 1, 200)
+        ).filter(VerifiedNews.published_at >= cutoff).all()
+        existing_titles = [title or "" for title, _ in existing_news]
         existing_embeddings = None
-        
         if self.model and existing_news:
-             existing_texts = [n.title + " " + (n.content[:200] if n.content else "") for n in existing_news]
-             if existing_texts:
-                existing_embeddings = self.model.encode(existing_texts, convert_to_tensor=True)
+            texts = [(title or "") + " " + (excerpt or "") for title, excerpt in existing_news]
+            existing_embeddings = _recent_embeddings(self.model, texts)
 
         for art_id in article_ids:
             article = session.query(RawNews).filter(RawNews.id == art_id).first()

@@ -2,7 +2,7 @@
 import asyncio
 import json
 import os
-from datetime import datetime
+from datetime import datetime, timedelta
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from unittest.mock import patch
@@ -123,7 +123,7 @@ def check(directory):
             assert request('GET', status_path)['phone'] is None
             print('PASS account status batching, first login, date and phone isolation')
             from src.database.models import Folder
-            from src.delivery.user_retention import (save_article, SaveRequest, _save_batches,
+            from src.delivery.user_retention import (save_article, SaveRequest, _reader_batches,
                                                      get_saved_articles_alias)
             from fastapi import HTTPException
             with SessionLocal() as db:
@@ -157,7 +157,7 @@ def check(directory):
                     assert len(entries) == len(expected[i % 4])
                     if i % 4 == 1:
                         assert entries[0]['image_url'].endswith('/fallback.jpg')
-                assert not _save_batches
+                assert not _reader_batches
 
             asyncio.run(saves())
             request('POST', '/api/v2/retention/save', body={'article_id': 'broken'}, status=422)
@@ -165,6 +165,34 @@ def check(directory):
             request('DELETE', '/api/retention/saved/fresh', 'fresh', {'article_id': '1'})
             assert request('GET', saved, 'fresh')['articles'] == []
             print('PASS concurrent saves, private lists, image fallback, folder validation and deletion')
+            from src.delivery.user_retention import HistoryRequest, track_history
+            with SessionLocal() as db:
+                db.add(User(firebase_uid='yesterday', last_active_date=datetime.utcnow()-timedelta(days=1),
+                            current_streak=6))
+                db.add(User(firebase_uid='missed', last_active_date=datetime.utcnow()-timedelta(days=3),
+                            current_streak=9))
+                db.commit()
+
+            async def history_batch():
+                replies = await asyncio.gather(
+                    *(track_history(HistoryRequest(article_id='2'), 'new-history') for _ in range(80)),
+                    track_history(HistoryRequest(news_id=1), 'yesterday'),
+                    track_history(HistoryRequest(news_id=2), 'yesterday'),
+                    track_history(HistoryRequest(news_id=3), 'missed'),
+                    track_history(HistoryRequest(news_id=999999), 'yesterday'),
+                    return_exceptions=True)
+                assert all(r['streak'] == 1 for r in replies[:80])
+                assert [r['streak'] for r in replies[80:83]] == [7, 7, 1]
+                assert isinstance(replies[-1], HTTPException) and replies[-1].status_code == 404
+                assert not _reader_batches
+
+            asyncio.run(history_batch())
+            for uid, expected in [('new-history', [2]), ('yesterday', [1, 2]), ('missed', [3])]:
+                rows = request('GET', history, uid)
+                assert sorted(row['id'] for row in rows) == expected
+            request('POST', '/api/retention/history', 'missed', {'news_id': -1}, status=422)
+            assert request('POST', '/api/v2/retention/history', 'yesterday', {'news_id': 1})['streak'] == 7
+            print('PASS history batching, duplicate prevention, mixed invalid stories and daily streaks')
             with SessionLocal() as db:
                 db.add(SystemConfig(config_key='maintenance_mode', config_value='true'))
                 db.commit()
