@@ -16,6 +16,7 @@ from typing import List, Dict, Any, Union
 from openai import AsyncOpenAI
 from lingua import Language, LanguageDetectorBuilder
 from src.config import settings
+from src.utils import local_mt
 from src.database.models import SessionLocal, VerifiedNews
 
 logger = logging.getLogger(__name__)
@@ -104,8 +105,8 @@ def _number_facts(text):
 class NewsTranslator:
     def __init__(self):
         # 1. Gather unique non-empty keys from settings pools
-        self.openai_keys = list(dict.fromkeys([k for k in settings.TRANSLATION_KEYS if k]))
-        self.groq_keys = list(dict.fromkeys([k for k in settings.GROQ_API_KEYS if k]))
+        self.openai_keys = [] if local_mt.local_only() else list(dict.fromkeys([k for k in settings.TRANSLATION_KEYS if k]))
+        self.groq_keys = [] if local_mt.local_only() else list(dict.fromkeys([k for k in settings.GROQ_API_KEYS if k]))
         
         # Combined Pool for high-speed rotation
         self.all_keys = self.openai_keys + self.groq_keys
@@ -151,7 +152,9 @@ class NewsTranslator:
             "Czech": "cs"
         }
         
-        if not self.all_keys:
+        if local_mt.local_only():
+            logger.info("Only local translation enabled")
+        elif not self.all_keys:
             logger.warning("No API keys found for NewsTranslator. Translation will be skipped.")
         else:
             logger.info(f"NewsTranslator initialized with {len(self.all_keys)} keys.")
@@ -159,7 +162,7 @@ class NewsTranslator:
         self._clients: Dict[str, AsyncOpenAI] = {}
         
         # NVIDIA Client setup
-        self.nvidia_keys = getattr(settings, "NVIDIA_API_KEYS", [])
+        self.nvidia_keys = [] if local_mt.local_only() else getattr(settings, "NVIDIA_API_KEYS", [])
         self.nvidia_clients = [
             AsyncOpenAI(base_url="https://integrate.api.nvidia.com/v1", api_key=k)
             for k in self.nvidia_keys
@@ -169,7 +172,7 @@ class NewsTranslator:
         
         if self.nvidia_clients:
             logger.info(f"NVIDIA API client initialized with {len(self.nvidia_clients)} keys for translation fallback.")
-        else:
+        elif not local_mt.local_only():
             logger.warning("No NVIDIA keys found. NVIDIA translation fallback will be disabled.")
         
         # 3. External Cache (for items with ID 0)
@@ -262,7 +265,15 @@ class NewsTranslator:
             if any(c.isalpha() and c not in source and
                    not unicodedata.name(c, "").startswith((script, "LATIN")) for c in result):
                 return False
-        return self.is_already_in_lang(result, target_lang)
+        if self.is_already_in_lang(result, target_lang):
+            return True
+        # Copied Latin names may dominate short headlines in other scripts.
+        # Recheck only after removing names also present in the source.
+        if target_lang in {"korean", "telugu", "tamil", "kannada", "malayalam"}:
+            names = set(re.findall(r"\b[A-Z][A-Za-z]{2,}\b", source))
+            reduced = re.sub(r"[A-Za-z]+", lambda m: "" if m[0] in names else m[0], result)
+            return reduced != result and self.is_already_in_lang(reduced, target_lang)
+        return False
 
     def _valid_fields(self, source, translated, lang):
         if not isinstance(translated, dict) or not source:
@@ -292,6 +303,8 @@ class NewsTranslator:
         Layer 3: NVIDIA API Catalog translation layer (High-speed, premium quality).
         Used as fallback/primary high-speed translation layer.
         """
+        if local_mt.local_only():
+            return await self.translate_text(text, target_lang)
         if not text or not target_lang:
             return text
             
@@ -326,6 +339,8 @@ class NewsTranslator:
         Layer 3.5: Microsoft Translator API (Cognitive Services translation layer).
         High-speed, premium quality fallback.
         """
+        if local_mt.local_only():
+            return await self.translate_text(text, target_lang)
         if not text or not target_lang:
             return text
             
@@ -373,6 +388,8 @@ class NewsTranslator:
         Layer 2.8: DeepL Translator API.
         High-speed, premium quality fallback.
         """
+        if local_mt.local_only():
+            return await self.translate_text(text, target_lang)
         if not text or not target_lang:
             return text
             
@@ -477,9 +494,10 @@ class NewsTranslator:
     async def translate_nllb(self, text: str, target_lang: str, attempts: int = 3) -> str:
         """
         Layer 3: Emergency Fallback using NLLB via Hugging Face.
-        Zero cost, infinite availability (within rate limits).
         Enhanced with robust retry logic and error handling.
         """
+        if local_mt.local_only():
+            return await self.translate_text(text, target_lang)
         if not text or not target_lang:
             return text
             
@@ -586,7 +604,7 @@ class NewsTranslator:
         return self._clients[key], provider
 
     async def translate_text(self, text: str, target_lang: str) -> str:
-        """Translate a single piece of text to target_lang with 4-layer failover."""
+        """Use the configured local worker or the legacy provider chain."""
         target_lang = normalize_language(target_lang).capitalize()
         if not text or target_lang == "English":
             return text
@@ -596,6 +614,10 @@ class NewsTranslator:
             logger.info(f"Skipping translation: text already in target language '{target_lang}'")
             return text
         
+        if local_mt.local_only():
+            fields = await self._local_fields({"0": {"t": text}}, target_lang)
+            return fields.get("0", {}).get("t", text)
+
         for keys in (self.groq_keys, self.openai_keys):
             for key in self._candidate_keys(keys)[:2]:
                 try:
@@ -719,6 +741,13 @@ class NewsTranslator:
             result.append(item)
         return result
 
+    async def _local_fields(self, fields, target_lang):
+        try:
+            return await local_mt.translate_fields(fields, self.google_lang_map.get(target_lang), self)
+        except (httpx.HTTPError, ValueError, KeyError, TypeError) as exc:
+            logger.warning("Local translation unavailable (%s)", type(exc).__name__)
+            return {}
+
     async def translate_node_bulk(self, node_data: Dict[str, Any], target_lang: str) -> Dict[str, Any]:
         """Mark and cache only complete translations, using request indexes to correlate stories."""
         target_lang = normalize_language(target_lang).capitalize()
@@ -731,7 +760,9 @@ class NewsTranslator:
             source = _story_text(story)
             fingerprint = hashlib.sha256(json.dumps(source, ensure_ascii=False, sort_keys=True).encode()).hexdigest()
             items.append((str(index), story, source, fingerprint))
-        cache_key = f"{target_lang}:v2"
+        # Do not reuse trial international translations produced by greedy decoding.
+        local_international = local_mt.local_only() and self.google_lang_map.get(target_lang) not in local_mt.INDIC
+        cache_key = f"{target_lang}:madlad-b4" if local_international else f"{target_lang}:v2"
 
         def load_cache():
             ids = {self._article_id(story) for _, story, _, _ in items} - {None}
@@ -761,7 +792,7 @@ class NewsTranslator:
         missing = [item for item in items if item[2] and not item[1]["is_translated"]]
         if not missing:
             return node_data
-        semaphore = asyncio.Semaphore(5)
+        semaphore = asyncio.Semaphore(2 if local_mt.local_only() else 5)
 
         async def translate_field(value):
             if isinstance(value, list):
@@ -773,6 +804,8 @@ class NewsTranslator:
                 output = {}
                 partial = {}
                 pending = {index: source for index, _, source, _ in batch}
+                if local_mt.local_only():
+                    return await self._local_fields(pending, target_lang)
                 keys = self._candidate_keys(self.groq_keys)[:2] + self._candidate_keys(self.openai_keys)[:1]
                 for key in keys:
                     if not self._candidate_keys([key]):
@@ -823,9 +856,6 @@ class NewsTranslator:
                 for index, _, source, _ in batch:
                     translated = output.get(index)
                     if not self._valid_fields(source, translated, target_lang):
-                        if any(row.get("status") == "quota" and row.get("retry_after", 0) > time.time()
-                               for row in self._key_status.values()) and not self._candidate_keys(self.all_keys):
-                            continue
                         try:
                             good = partial.get(index, {})
                             names = [name for name in source if name not in good]

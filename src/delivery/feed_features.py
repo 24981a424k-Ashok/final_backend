@@ -192,6 +192,19 @@ async def translate_question(item, lang):
         return True
 
     hint = "Use Telugu script. Example: \u0c0e\u0c2a\u0c4d\u0c2a\u0c41\u0c21\u0c41? " if lang == "telugu" else ""
+    # Local translation must never reach ask_model, even after validation fails.
+    from src.utils.local_mt import local_only
+    if local_only():
+        translated = await translator._local_fields({"quiz": payload}, lang.capitalize())
+        quiz = translated.get("quiz", {})
+        if not all(valid(key, quiz.get(key)) for key in payload):
+            raise HTTPException(503, "Question translation could not be verified. Please retry.")
+        options = [quiz[key].strip() for key in keys]
+        if len({value.casefold() for value in options}) != 4:
+            raise HTTPException(503, "Question translation could not be verified. Please retry.")
+        return {**item, "question": quiz["question"], "explanation": quiz["explanation"],
+                "options": options}
+
     resolved = {}
     for attempt in range(3):
         pending = {str(i): payload[k] for i, k in enumerate(payload) if k not in resolved}

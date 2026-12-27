@@ -348,30 +348,37 @@ def _read_saves(uids):
 
 
 @router.get("/history/{firebase_uid}")
-def get_history(firebase_uid: str, reader_uid: ReaderUID):
+async def get_history(firebase_uid: str, reader_uid: ReaderUID):
+    check_reader_uid(reader_uid, firebase_uid)
+    return await _submit_reader_request(_read_history, reader_uid)
+
+
+def _read_history(uids):
+    # Deduplicate the database lookup, never share an account's response.
+    articles = {uid: [] for uid in uids}
     with _account_slots, SessionLocal() as db:
-        check_reader_uid(reader_uid, firebase_uid)
-        return _fetch_history(reader_uid, db)
-
-
-def _fetch_history(firebase_uid: str, db: Session):
-    history = db.query(ReadHistory.read_at, VerifiedNews.id, VerifiedNews.title,
-                       RawNews.source_name, RawNews.url, RawNews.id.label("source_id")).join(
-        User, ReadHistory.user_id == User.id
-    ).join(VerifiedNews, ReadHistory.news_id == VerifiedNews.id).outerjoin(
-        RawNews, VerifiedNews.raw_news_id == RawNews.id
-    ).filter(User.firebase_uid == firebase_uid).order_by(ReadHistory.read_at.desc()).all()
-    return [{"id": h.id, "title": h.title,
-             "source": h.source_name if h.source_id is not None else "Unknown",
-             "read_at": h.read_at.isoformat(),
-             "url": h.url if h.source_id is not None else "#"} for h in history]
+        rows = db.query(
+            User.firebase_uid, ReadHistory.read_at, VerifiedNews.id, VerifiedNews.title,
+            RawNews.source_name, RawNews.url, RawNews.id.label("source_id")
+        ).select_from(User).join(ReadHistory, ReadHistory.user_id == User.id).join(
+            VerifiedNews, ReadHistory.news_id == VerifiedNews.id
+        ).outerjoin(RawNews, VerifiedNews.raw_news_id == RawNews.id).filter(
+            User.firebase_uid.in_(list(articles))
+        ).order_by(ReadHistory.read_at.desc(), VerifiedNews.id.desc()).all()
+    for h in rows:
+        articles[h.firebase_uid].append({
+            "id": h.id, "title": h.title,
+            "source": h.source_name if h.source_id is not None else "Unknown",
+            "read_at": h.read_at.isoformat(), "url": h.url if h.source_id is not None else "#",
+        })
+    return [JSONResponse(articles[uid], headers={"Cache-Control": "private, no-store"})
+            for uid in uids]
 
 
 @router_api.get("/api/user/read-history")
-def get_history_api(reader_uid: ReaderUID, uid: str | None = None):
-    with _account_slots, SessionLocal() as db:
-        check_reader_uid(reader_uid, uid)
-        return _fetch_history(reader_uid, db)
+async def get_history_api(reader_uid: ReaderUID, uid: str | None = None):
+    check_reader_uid(reader_uid, uid)
+    return await _submit_reader_request(_read_history, reader_uid)
 
 
 @router.delete("/history/{firebase_uid}")

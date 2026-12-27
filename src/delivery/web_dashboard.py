@@ -19,7 +19,7 @@ from typing import List, Optional, Dict, Any
 from fastapi import APIRouter, Request, Response, Depends, HTTPException, BackgroundTasks, Body, Form, File, UploadFile
 from src.utils.redis_cache import redis_cache
 from src.delivery.feed_features import cached_result, market_quotes, ask_model, make_quiz, translate_question
-from sqlalchemy import func
+from sqlalchemy import Text, cast, func
 import hashlib
 from fastapi.templating import Jinja2Templates
 from sqlalchemy import or_
@@ -687,7 +687,10 @@ async def _bootstrap_response(response, background_tasks, category, country, lan
 
 
 async def _refresh_requested_feed(category, country, lang, latest, prior_cycle, has_snapshot):
-    if prior_cycle and not has_snapshot:
+    from src.utils.local_mt import local_only
+    # Do not fill a single local CPU queue with historical work on a cold
+    # start. Existing prior snapshots are served by _bootstrap_response.
+    if prior_cycle and not has_snapshot and not local_only():
         await asyncio.gather(
             refresh_localized_bootstrap(category, country, lang, prior_cycle),
             refresh_localized_bootstrap(category, country, lang, latest),
@@ -776,7 +779,8 @@ async def warm_localized_dashboards(db, translation_engine, initial_languages):
             scopes.add((_category_key(category) or None, country, lang))
     db.close()
     jobs = sorted(scopes, key=lambda item: (item[2] not in preferred, bool(item[0] or item[1]), str(item)))
-    semaphore = asyncio.Semaphore(3)
+    from src.utils.local_mt import local_only
+    semaphore = asyncio.Semaphore(1 if local_only() else 3)
 
     async def warm(scope):
         async with semaphore:
@@ -1007,7 +1011,10 @@ async def _fetch_bootstrap_data(category, country, lang, db, translation_engine=
     try:
         now_utc = datetime.utcnow()
         manual_cutoff = now_utc - timedelta(hours=24)
+        # Exclude automatic articles before materializing their content and
+        # multilingual caches. Also support legacy double-encoded metadata.
         recent_manual = db.query(VerifiedNews).filter(
+            cast(VerifiedNews.analysis, Text).contains("is_manual", autoescape=True),
             VerifiedNews.created_at >= manual_cutoff, VerifiedNews.archived_at.is_(None), VerifiedNews.is_fake.is_not(True)
         ).order_by(VerifiedNews.created_at.desc()).all() if cycle_id and lang == "english" else []
         

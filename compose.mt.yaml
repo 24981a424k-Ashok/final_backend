@@ -1,0 +1,48 @@
+x-mt: &translation
+  TRANSLATION_MODE: local
+  INDIC_URL: http://indic:8090
+  MADLAD_URL: ${LOCAL_MADLAD_URL:-}
+  PRETRANSLATE_LANGUAGES: ${PRETRANSLATE_LANGUAGES:-te,hi}
+
+services:
+  scheduler:
+    environment:
+      <<: *translation
+  web:
+    environment:
+      <<: *translation
+  indic: &worker
+    image: uniarc-local:mt
+    build:
+      context: .
+      dockerfile: Dockerfile.mt
+    environment:
+      MODEL_KIND: indic
+      OPENBLAS_NUM_THREADS: "1"
+      OMP_NUM_THREADS: "1"
+    volumes:
+      - ${INDIC_MODEL_PATH:?supply IndicTrans2 directory}:/model:ro
+    read_only: true
+    mem_limit: 1350m
+    memswap_limit: 1350m
+    cpu_shares: 128
+    cpus: 0.55
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://localhost:8090/health', timeout=10)"]
+      interval: 30s
+      timeout: 12s
+      retries: 4
+      start_period: 90s
+  madlad:
+    <<: *worker
+    profiles: ["international"]
+    environment:
+      MODEL_KIND: madlad
+      OPENBLAS_NUM_THREADS: "1"
+      OMP_NUM_THREADS: "1"
+    volumes:
+      - ${MADLAD_MODEL_PATH:-./models/madlad}:/model:ro
+    mem_limit: 5g
+    memswap_limit: 5g
+    cpus: 1.5

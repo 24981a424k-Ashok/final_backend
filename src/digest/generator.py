@@ -176,7 +176,14 @@ class DigestGenerator:
                 if age < 4: score += 5
             return score
 
-        sorted_news = sorted(recent_news, key=lambda n: (calculate_rank_score(n), bool(n.image_url)), reverse=True)
+        # Leave editorial priority and credibility intact. A missing image
+        # must not keep a newer, equally ranked report out of its country slot.
+        def rank(story):
+            timestamp = story.published_at or story.created_at or datetime.min
+            return (calculate_rank_score(story), timestamp.replace(tzinfo=None),
+                    bool(story.image_url), story.id or 0)
+
+        sorted_news = sorted(recent_news, key=rank, reverse=True)
 
         # Take one ranked story from each edition before taking seconds.
         from collections import defaultdict

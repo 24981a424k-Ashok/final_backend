@@ -515,6 +515,7 @@ def start_scheduler():
     def _run_async_cycle():
         import asyncio
         from datetime import datetime, timedelta
+        started = time.monotonic()
         run_time = datetime.now()
         next_run = run_time + timedelta(minutes=15)
         logger.info(f"--- 🚀 NEWS CYCLE START: {run_time.strftime('%H:%M:%S')} (Next: {next_run.strftime('%H:%M:%S')}) ---")
@@ -526,8 +527,7 @@ def start_scheduler():
         finally:
             loop.close()
         
-        end_time = datetime.now()
-        duration = (end_time - run_time).total_seconds()
+        duration = time.monotonic() - started
         
         logger.info("News cycle finished after {:.1f}s, complete={}", duration, completed)
 

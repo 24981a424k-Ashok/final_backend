@@ -9,6 +9,7 @@ from loguru import logger
 from sqlalchemy import text
 
 from src.database.models import engine, init_db
+from src.scheduler.clock_guard import ScheduleClock
 
 # Separate from the per-edition transaction lock in task_scheduler.
 _SERVICE_LOCK = 178640422
@@ -50,6 +51,7 @@ def run_service(startup_tasks):
         startup_tasks()
         if stopping.is_set():
             return
+        clock = ScheduleClock()
         scheduler = start_scheduler()
         logger.info("Standalone scheduler started, pid={}", os.getpid())
         try:
@@ -58,7 +60,12 @@ def run_service(startup_tasks):
                 connection.execute(text("SELECT 1"))
                 connection.commit()
                 _HEARTBEAT.touch()
-                stopping.wait(10)
+                for _ in range(5):
+                    if stopping.wait(2):
+                        break
+                    drift = clock.reconcile(scheduler)
+                    if drift:
+                        logger.warning("Clock changed by {:.2f}s, rechecking due jobs", drift)
             if not stopping.is_set():
                 raise RuntimeError("Scheduler stopped unexpectedly")
         finally:

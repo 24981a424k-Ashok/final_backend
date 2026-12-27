@@ -17,6 +17,11 @@ x-settings: &settings
   ADMIN_JWT_SECRET: ${UNIARC_ADMIN_SECRET:?provide an independent admin secret}
   DATA_DIR_PATH: /app/data
   PYTHON_DOTENV_DISABLED: '1'
+  MALLOC_ARENA_MAX: '2'
+  OMP_NUM_THREADS: '1'
+  OPENBLAS_NUM_THREADS: '1'
+  MKL_NUM_THREADS: '1'
+  TOKENIZERS_PARALLELISM: 'false'
   PYTHONUNBUFFERED: '1'
 services:
   postgres:
@@ -34,6 +39,7 @@ services:
       retries: 20
   redis:
     image: redis:7-alpine
+    command: [redis-server, --maxmemory, 256mb, --maxmemory-policy, volatile-lru]
     restart: unless-stopped
     healthcheck:
       test: ["CMD", "redis-cli", "ping"]

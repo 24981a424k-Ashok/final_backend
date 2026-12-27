@@ -24,3 +24,5 @@ SQLAlchemy>=2.0.43,<2.1
 tweepy>=4.16.0,<5
 twilio>=9.8.2,<10
 uvicorn>=0.37.0,<1
+uvloop>=0.21,<1; sys_platform == "linux"
+httptools>=0.7,<1; sys_platform == "linux"
