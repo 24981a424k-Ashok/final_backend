@@ -100,8 +100,8 @@ class PublicReadBatch:
             # Close admission before reading the DB. Later arrivals must see any
             # new edition, moderation action or maintenance change immediately.
             # Keep low-traffic reads fast. When a batch is queued or other
-            # reads are active, let staggered mobile requests join for 60 ms.
-            await asyncio.sleep(0.060 if key[0] in self.limits or len(self.pending) > 1 else 0.005)
+            # reads are active, coalesce overlapping work before database access.
+            await asyncio.sleep(0.120 if key[0] in self.limits or len(self.pending) > 1 else 0.005)
             del self.pending[key]
             await self._bounded(scope, receive, forward)
         finally:

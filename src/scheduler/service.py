@@ -34,6 +34,13 @@ def run_service(startup_tasks):
     from src.config.firebase_config import initialize_firebase
     from src.scheduler.task_scheduler import start_scheduler
 
+    # Lower priority only for the separate scheduler, never for web workers.
+    if hasattr(os, "nice"):
+        try:
+            if os.nice(0) < 5:
+                os.nice(5)
+        except OSError as exc:
+            logger.warning("Could not lower scheduler priority: {}", exc)
     stopping = Event()
     for sig in (signal.SIGINT, signal.SIGTERM):
         signal.signal(sig, lambda *_: stopping.set())

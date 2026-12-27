@@ -255,44 +255,74 @@ app.include_router(admin_router)
 _maintenance_reads = {}
 
 
-def _read_maintenance():
-    from src.database.models import SessionLocal, SystemConfig
+_EDITION_PATHS = frozenset({
+    "/api/v2/bootstrap", "/api/v2/cycle", "/api/v2/intel",
+    "/api/v2/ai-briefs", "/api/v2/get-student-news",
+})
+
+
+def _read_flags(with_edition):
+    from sqlalchemy import select, true
+    from src.database.models import SessionLocal, SystemConfig, DailyDigest
+    mode = select(SystemConfig.config_value).where(
+        SystemConfig.config_key == "maintenance_mode"
+    ).scalar_subquery()
     with SessionLocal() as db:
-        mode = db.query(SystemConfig.config_value).filter_by(config_key="maintenance_mode").scalar()
-        return (mode or "").lower() == "true"
+        if not with_edition:
+            value = db.scalar(select(mode))
+            return (value or "").lower() == "true", None
+        # A single snapshot for the flag and the two latest published dates.
+        recent = (select(DailyDigest.date).where(DailyDigest.is_published.is_(True))
+                  .distinct().order_by(DailyDigest.date.desc()).limit(2).subquery())
+        flags = select(mode.label("flag")).subquery()
+        rows = db.execute(select(flags.c.flag, recent.c.date).select_from(
+            flags.outerjoin(recent, true())
+        ).order_by(recent.c.date.desc())).all()
+        return (rows[0][0] or "").lower() == "true", tuple(
+            row[1].isoformat() for row in rows if row[1] is not None)
 
 
-async def _maintenance_enabled():
-    # Group simultaneous flag checks only. Never share authenticated responses.
+async def _request_flags(with_edition):
+    # Only group requests received before the database read starts.
     loop = asyncio.get_running_loop()
-    if loop not in _maintenance_reads:
+    key = (loop, with_edition)
+    if key not in _maintenance_reads:
         async def read():
             try:
-                await asyncio.sleep(0.005)
+                await asyncio.sleep(0.012 if with_edition else 0.005)
             finally:
-                _maintenance_reads.pop(loop, None)
-            return await asyncio.to_thread(_read_maintenance)
-        _maintenance_reads[loop] = loop.create_task(read())
-    return await asyncio.shield(_maintenance_reads[loop])
+                _maintenance_reads.pop(key, None)
+            return await asyncio.to_thread(_read_flags, with_edition)
+        _maintenance_reads[key] = loop.create_task(read())
+    return await asyncio.shield(_maintenance_reads[key])
 
 
-@app.middleware("http")
-async def maintenance_middleware(request: Request, call_next):
-    skip_paths = ["/api/admin", "/admin", "/static", "/health", "/favicon.ico"]
-    if any(request.url.path.startswith(path) for path in skip_paths):
-        return await call_next(request)
-    try:
-        if await _maintenance_enabled():
-            return HTMLResponse(content="""
-                <!DOCTYPE html><html><head><title>Maintenance</title></head>
-                <body style="background:#020617;color:white;font-family:sans-serif;text-align:center;padding:4rem;">
-                <h1>Neural Maintenance</h1>
-                <p>We'll be back online within minutes.</p></body></html>
-            """, status_code=503)
-    except Exception as e:
-        logger.error(f"Maintenance check failed: {e}")
-    return await call_next(request)
+class MaintenanceMiddleware:
+    """Check flags without creating an extra streaming task for every request."""
+    def __init__(self, app):
+        self.app = app
 
+    async def __call__(self, scope, receive, send):
+        if scope["type"] == "http" and not scope["path"].startswith(
+                ("/api/admin", "/admin", "/static", "/health", "/favicon.ico")):
+            try:
+                maintenance, dates = await _request_flags(scope["path"] in _EDITION_PATHS)
+            except Exception as exc:
+                logger.error("Maintenance check failed: {}", exc)
+            else:
+                if maintenance:
+                    response = HTMLResponse(
+                        '<!DOCTYPE html><html><head><title>Maintenance</title></head>'
+                        '<body style="background:#020617;color:white;font-family:sans-serif;text-align:center;padding:4rem;">'
+                        "<h1>Neural Maintenance</h1><p>We'll be back online within minutes.</p></body></html>",
+                        status_code=503)
+                    return await response(scope, receive, send)
+                if dates is not None:
+                    scope.setdefault("state", {})["published_dates"] = dates
+        await self.app(scope, receive, send)
+
+
+app.add_middleware(MaintenanceMiddleware)
 app.add_middleware(PublicReadBatch)
 
 # Re-enable backend static file serving specifically for user-uploaded images and generated graphics

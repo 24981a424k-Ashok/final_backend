@@ -83,7 +83,7 @@ LANGUAGE_TO_STATES = {
 router = APIRouter()
 # templates = Jinja2Templates(directory="web/templates") # REMOVED: Backend is pure API now
 
-from fastapi.responses import RedirectResponse
+from fastapi.responses import RedirectResponse, JSONResponse
 @router.get("/admin", include_in_schema=False)
 async def admin_redirect():
     """Shortcut to the AI Command Center."""
@@ -569,11 +569,21 @@ def _serve_snapshot(payload, latest_cycle, status):
     }
 
 
+def _request_cycle(request, db):
+    dates = getattr(request.state, "published_dates", None)
+    if dates is None:
+        return _published_cycle(db)
+    return dates[0] if dates else None
+
+
 @router.get("/api/v2/cycle")
-def published_news_cycle(response: Response, db: Session = Depends(get_db)):
+async def published_news_cycle(request: Request, response: Response):
     response.headers["Cache-Control"] = "no-store"
-    with db:
-        return {"cycle_id": _published_cycle(db)}
+    dates = getattr(request.state, "published_dates", None)
+    if dates is None:
+        with SessionLocal() as db:
+            return {"cycle_id": _published_cycle(db)}
+    return {"cycle_id": dates[0] if dates else None}
 
 
 @router.get("/api/v2/bootstrap")
@@ -594,7 +604,9 @@ async def api_bootstrap(
     try:
         from fastapi.encoders import jsonable_encoder
         from fastapi.responses import JSONResponse
-        cycles = _published_cycles(db)
+        cycles = getattr(request.state, "published_dates", None)
+        if cycles is None:
+            cycles = _published_cycles(db)
         latest = cycles[0] if cycles else None
         public = latest and not category and not country
         if public:
@@ -1881,11 +1893,11 @@ async def _serve_localized_page(response, key, lang, articles, **fields):
 
 
 @router.get("/api/v2/intel")
-async def get_reader_intel(response: Response, lang: str = "english", db: Session = Depends(get_db)):
+async def get_reader_intel(request: Request, response: Response, lang: str = "english", db: Session = Depends(get_db)):
     lang = normalize_language(lang)
     if lang not in LANGUAGE_CODES.values():
         raise HTTPException(422, "Unsupported language")
-    cycle = _published_cycle(db)
+    cycle = _request_cycle(request, db)
     key = f"uniarc:intel:v4:{lang}:cycle={cycle}"
     db.close()
     result = await redis_cache.get(key)
@@ -1920,7 +1932,7 @@ async def get_reader_intel(response: Response, lang: str = "english", db: Sessio
         result = await _serve_localized_page(response, key, lang, reports, cycle_id=cycle)
     # Check cached editions and prior-edition fallbacks too.
     response.headers["Cache-Control"] = "no-store"
-    return _visible_page(db, result)
+    return JSONResponse(_visible_page(db, result), headers={"Cache-Control": "no-store"})
 
 
 @router.post("/api/v2/universe/news")
@@ -2498,7 +2510,7 @@ def _matches_student_profile(article, profile):
 
 @router.get("/api/v2/get-student-news")
 @router.get("/api/get-student-news")
-async def api_get_student_news(response: Response, category: str = 'All Updates', country: str = 'Global', lang: str = 'english', page: int = 1, db: Session = Depends(get_db), profile: str = 'General'):
+async def api_get_student_news(request: Request, response: Response, category: str = 'All Updates', country: str = 'Global', lang: str = 'english', page: int = 1, db: Session = Depends(get_db), profile: str = 'General'):
     """Async student news portal with automated translation and categorization."""
     if page < 1:
         raise HTTPException(status_code=422, detail="Page must be positive")
@@ -2509,7 +2521,7 @@ async def api_get_student_news(response: Response, category: str = 'All Updates'
     if lang not in LANGUAGE_CODES.values():
         raise HTTPException(status_code=422, detail="Unsupported language")
     try:
-        cycle = _published_cycle(db)
+        cycle = _request_cycle(request, db)
         db.close()
         target_name = normalize_country(country)[0]
         country_key = target_name.lower()
@@ -2539,7 +2551,7 @@ async def api_get_student_news(response: Response, category: str = 'All Updates'
         cached = await redis_cache.get(cache_key)
         if cached:
             response.headers["Cache-Control"] = "no-store"
-            return _visible_page(db, cached)
+            return JSONResponse(_visible_page(db, cached), headers={"Cache-Control": "no-store"})
         aliases = set(normalize_country(country)[1])
         articles = [a for a in raw_cache.get("articles", [])
                     if (target_name == "Global" or _matches_country(a, aliases))
@@ -3293,9 +3305,27 @@ async def admin_trigger_cycle(background_tasks: BackgroundTasks, auth: str = Dep
 _AI_BRIEFS_CACHE: Dict[str, Any] = {}
 _AI_BRIEFS_CACHE_TTL = 300  # 5 minutes
 
+# Only the default public English page. Validate every lookup against the
+# ordered story IDs and both PostgreSQL row versions (including image repairs).
+_brief_front_page = None
+
+
+def _brief_signature():
+    from sqlalchemy import literal_column
+    with SessionLocal() as session:
+        rows = (session.query(
+            VerifiedNews.id, literal_column("verified_news.xmin::text"),
+            literal_column("raw_news.xmin::text"), func.count().over()
+        ).outerjoin(RawNews, VerifiedNews.raw_news_id == RawNews.id)
+          .filter(VerifiedNews.category == "AI Tech", *_public_news())
+          .order_by(VerifiedNews.published_at.desc(), VerifiedNews.created_at.desc(),
+                    VerifiedNews.id.desc()).limit(20).all())
+        return tuple(tuple(row) for row in rows)
+
+
 @router.get("/api/v2/ai-briefs")
 async def get_ai_briefs(
-    response: Response,
+    request: Request, response: Response,
     page: int = 1,
     page_size: int = 20,
     filter: str = "all",       # all | Research Paper | Company Blog | News | Community | Product | Newsletter
@@ -3313,11 +3343,20 @@ async def get_ai_briefs(
     lang = normalize_language(lang)
     if lang not in LANGUAGE_CODES.values() or page < 1 or not 1 <= page_size <= 50:
         raise HTTPException(status_code=422, detail="Invalid page, page size, or language")
-    cache_key = f"ai_briefs:{_published_cycle(db)}:{page}:{page_size}:{filter}:{lang}"
+    cache_key = f"ai_briefs:{_request_cycle(request, db)}:{page}:{page_size}:{filter}:{lang}"
     now_ts = _time.time()
-
+    global _brief_front_page
+    signature = None
     response.headers["Cache-Control"] = "no-store"
     try:
+        if (lang == "english" and page == 1 and page_size == 20 and filter == "all"
+                and db.get_bind().dialect.name == "postgresql"):
+            signature = await asyncio.to_thread(_brief_signature)
+            cached_page = _brief_front_page
+            if (cached_page and cached_page[:2] == (cache_key, signature)
+                    and time.monotonic() < cached_page[2]):
+                return Response(content=cached_page[3], media_type="application/json",
+                                headers={"Cache-Control": "no-store"})
         query = db.query(VerifiedNews).filter(VerifiedNews.category == "AI Tech", *_public_news())
 
         # Sub-category filter
@@ -3374,6 +3413,12 @@ async def get_ai_briefs(
             "translation_status": "ready" if ready else "pending",
         }
 
+        if signature and ready:
+            rendered = JSONResponse(result, headers={"Cache-Control": "no-store"})
+            if (len(rendered.body) <= 2_000_000 and signature[0][-1] == total
+                    and [r[0] for r in signature] == [item["id"] for item in serialized]):
+                _brief_front_page = (cache_key, signature, time.monotonic() + 30, rendered.body)
+            return rendered
         if ready and lang != "english":
             if len(_AI_BRIEFS_CACHE) >= 256:
                 _AI_BRIEFS_CACHE.pop(next(iter(_AI_BRIEFS_CACHE)))

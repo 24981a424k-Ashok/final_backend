@@ -44,6 +44,30 @@ def check():
         db.add(DailyDigest(is_published=True, date=now, content_json=digest))
         db.commit()
 
+    import main as backend
+    from src.database.models import SystemConfig
+
+    async def check_grouped_flags():
+        with patch.object(backend, "_read_flags", wraps=backend._read_flags) as reads:
+            group = await asyncio.gather(*(backend._request_flags(True) for _ in range(100)))
+            assert group == [(False, (now.isoformat(),))] * 100
+            assert reads.call_count == 1
+            assert await backend._request_flags(False) == (False, None)
+            assert reads.call_count == 2
+            assert not backend._maintenance_reads
+
+    asyncio.run(check_grouped_flags())
+    with SessionLocal() as db:
+        db.add(SystemConfig(config_key="maintenance_mode", config_value="true"))
+        db.commit()
+    for path in ("bootstrap", "cycle", "intel", "ai-briefs", "get-student-news", "markets"):
+        assert client.get("/api/v2/" + path).status_code == 503
+    with SessionLocal() as db:
+        db.query(SystemConfig).filter_by(config_key="maintenance_mode").delete()
+        db.commit()
+    assert client.get("/api/v2/cycle").json()["cycle_id"] == now.isoformat()
+    print("PASS grouped edition reads and immediate maintenance changes")
+
     def get(path):
         response = client.get("/api/" + path)
         assert response.status_code == 200, (path, response.status_code)
