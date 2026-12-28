@@ -1791,14 +1791,25 @@ async def translate_node(payload: TranslateNodeRequest):
 
 
 async def _do_translate(stories, lang, node_title="", **node_fields):
-    translated = await translator.translate_stories(stories, lang)
+    from src.utils.local_mt import local_only
     fields = {"node_title": node_title, **node_fields}
+    outputs = {}
+    if local_only():
+        # Submit metadata alongside stories so it joins the same inference batch.
+        keys = [key for key, value in fields.items() if value]
+        translated, *values = await asyncio.gather(
+            translator.translate_stories(stories, lang),
+            *(translator.translate_text(fields[key], lang) for key in keys),
+        )
+        outputs = dict(zip(keys, values))
+    else:
+        translated = await translator.translate_stories(stories, lang)
     completed = 0
     failures = 0
     for key, value in fields.items():
         if not value:
             continue
-        output = await translator.translate_text(value, lang)
+        output = outputs[key] if key in outputs else await translator.translate_text(value, lang)
         if translator.valid_translation(value, output, lang):
             fields[key] = output
             completed += 1
@@ -1865,7 +1876,17 @@ async def _translate_complete_page(stories, lang):
         async def translate():
             result = await asyncio.wait_for(translator.translate_stories(stories, lang), timeout=45)
             return result if _complete_translation(stories, result) else []
-        translated = await cached_result(f"localized:{lang}:{fingerprint}", 900, translate)
+        from src.utils.local_mt import local_only
+        request = cached_result(f"localized:{lang}:{fingerprint}", 900, translate)
+        if local_only():
+            # cached_result shields the shared producer. Keep serving the
+            # previous localized page while the new edition fills its cache.
+            try:
+                translated = await asyncio.wait_for(request, timeout=0.4)
+            except TimeoutError:
+                return [], "pending"
+        else:
+            translated = await request
     except Exception as exc:
         logger.warning("Translation for %s unavailable (%s)", lang, type(exc).__name__)
         return [], "unavailable"

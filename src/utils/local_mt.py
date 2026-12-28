@@ -1,3 +1,4 @@
+import asyncio
 import os
 
 import httpx
@@ -24,10 +25,26 @@ async def translate_fields(fields, code, engine):
               or engine.is_already_in_lang(s, target)}
     pending = [s for s in texts if s not in lookup]
     async with httpx.AsyncClient(timeout=httpx.Timeout(40, connect=2), trust_env=False) as client:
+        deadline = asyncio.get_running_loop().time() + 36
         for start in range(0, len(pending), 24):
             group = pending[start:start+24]
-            response = await client.post(endpoint.rstrip("/") + "/translate",
-                                         json={"lang": code, "texts": group})
+            url = endpoint.rstrip("/") + "/translate"
+            payload = {"lang": code, "texts": group}
+            if code in INDIC:
+                response = await client.post(url, json=payload)
+            else:
+                # A pending job is never a translation. The worker coalesces
+                # identical submissions and keeps computing after cancellation.
+                try:
+                    async with asyncio.timeout_at(deadline):
+                        while True:
+                            response = await client.post(
+                                url, json=payload, headers={"Prefer": "respond-async"})
+                            if response.status_code != 202:
+                                break
+                            await asyncio.sleep(2)
+                except TimeoutError:
+                    return {}
             response.raise_for_status()
             results = response.json()["results"]
             if not isinstance(results, list) or len(results) != len(group):

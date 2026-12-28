@@ -8,7 +8,7 @@ from datetime import datetime, timedelta
 from typing import List, Dict, Any
 from apscheduler.schedulers.background import BackgroundScheduler
 from sqlalchemy import text
-from sqlalchemy.orm import Session
+from sqlalchemy.orm import Session, defer
 from loguru import logger
 
 from src.config.settings import SCHEDULE_TIME
@@ -177,15 +177,19 @@ async def _run_news_cycle():
                 return False
 
             verifier = VerificationEngine()
-            unprocessed = db.query(RawNews).filter(RawNews.processed == False).all()
-            verified_count = verifier.verify_batch(db, [n.id for n in unprocessed])
+            # Verification fetches its own rows. Do not retain all raw article
+            # bodies through analysis, translation and notification delivery.
+            pending_ids = [row.id for row in db.query(RawNews.id).filter(RawNews.processed.is_(False))]
+            verified_count = verifier.verify_batch(db, pending_ids)
+            del pending_ids, verifier
             logger.info(f"Verified {verified_count} articles.")
 
         # 4. Analyze (Deep Intelligence)
         logger.info("Step 4: AI Analysis")
         with SessionLocal() as db:
             analyzer = LLMAnalyzer()
-            unanalyzed = db.query(VerifiedNews).filter(VerifiedNews.impact_score == None).all()
+            unanalyzed = db.query(VerifiedNews).options(defer(VerifiedNews.translation_cache)).filter(
+                VerifiedNews.impact_score.is_(None)).all()
             
             if unanalyzed:
                 sports_articles = []
@@ -248,14 +252,17 @@ async def _run_news_cycle():
                     for (news, _), result in zip(sports_articles, sports_results):
                         apply_analysis_to_news(news, result)
                         news.category = "Sports"
+                    del sports_results
                 
                 if other_articles:
                     other_results = await analyzer.analyze_batch([a[1] for a in other_articles], is_sports=False)
                     for (news, _), result in zip(other_articles, other_results):
                         apply_analysis_to_news(news, result)
+                    del other_results
                 
                 db.commit()
                 logger.info(f"AI Intelligence applied to {len(unanalyzed)} articles.")
+                del sports_articles, other_articles, unanalyzed
             
             # Cleanup un-verified processed raw news (exclude news that became verified)
             db.execute(text("""
@@ -372,7 +379,7 @@ async def check_topic_tracking(db: Session):
         
         # Look for news from the last hour that matches active tracks
         one_hour_ago = datetime.utcnow() - timedelta(hours=1)
-        new_articles = db.query(VerifiedNews).filter(VerifiedNews.created_at > one_hour_ago, VerifiedNews.is_fake.is_(False),
+        new_articles = db.query(VerifiedNews).options(defer(VerifiedNews.translation_cache)).filter(VerifiedNews.created_at > one_hour_ago, VerifiedNews.is_fake.is_(False),
                                                    VerifiedNews.archived_at.is_(None)).all()
         
         if not new_articles:
@@ -526,6 +533,17 @@ def start_scheduler():
             completed = loop.run_until_complete(run_news_cycle())
         finally:
             loop.close()
+            asyncio.set_event_loop(None)
+            if os.getenv("UNIARC_ROLE") == "scheduler":
+                # Only trim the isolated scheduler between editions. Never
+                # pause web workers or require glibc for correctness.
+                import gc
+                gc.collect()
+                try:
+                    import ctypes
+                    ctypes.CDLL(None).malloc_trim(0)
+                except (ImportError, AttributeError, OSError):
+                    pass
         
         duration = time.monotonic() - started
         
