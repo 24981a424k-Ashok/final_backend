@@ -511,7 +511,7 @@ async def run_twitter_only_cycle():
         db.close()
         logger.info("Twitter Cycle Completed.")
 
-def start_scheduler():
+def start_scheduler(stopping=None):
     scheduler = BackgroundScheduler()
     
     # Run every 15 minutes (Balanced Update Cycle)
@@ -531,7 +531,23 @@ def start_scheduler():
         loop = asyncio.new_event_loop()
         asyncio.set_event_loop(loop)
         try:
-            completed = loop.run_until_complete(run_news_cycle())
+            async def run_until_stopped():
+                if stopping is None:
+                    return await run_news_cycle()
+                if stopping.is_set():
+                    return False
+                task = asyncio.create_task(run_news_cycle())
+                while not task.done():
+                    if stopping.is_set():
+                        task.cancel()
+                        await asyncio.gather(task, return_exceptions=True)
+                        _set_cycle_status(last_news_cycle_status="interrupted")
+                        logger.info("Stopped active news cycle on shutdown")
+                        return False
+                    await asyncio.wait({task}, timeout=0.25)
+                return task.result()
+
+            completed = loop.run_until_complete(run_until_stopped())
         finally:
             loop.close()
             asyncio.set_event_loop(None)

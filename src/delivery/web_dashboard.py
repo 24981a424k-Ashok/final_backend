@@ -676,6 +676,27 @@ async def _bootstrap_response(response, background_tasks, category, country, lan
                 return _serve_snapshot({
                     **global_snapshot, "digest": digest, "selected_category": category, "selected_country": country,
                 }, latest, "pending")
+    if latest:
+        # Cold start: reuse completed article translations before a full snapshot exists.
+        for edition in (latest, prior_cycle):
+            if not edition:
+                continue
+            key = f"uniarc:bootstrap:pending-v1:{edition}:{category}:{country}:{lang}"
+            localized = await redis_cache.get(key)
+            if localized is None:
+                localized = await _fetch_bootstrap_data(
+                    category, country, lang, db, cycle_id=edition, cache_only=True)
+                localized.pop("_translation_complete", None)
+                for section in _DASHBOARD_SECTIONS:
+                    localized["digest"][section] = [
+                        row for row in localized["digest"].get(section, []) if row.get("is_translated")]
+                await redis_cache.set(key, localized, ttl=5)
+            if localized["digest"].get("top_stories"):
+                return _serve_snapshot(localized, latest, "pending")
+        # Never label the original language as a completed translation.
+        source = await _bootstrap_response(response, background_tasks, category, country, "english", db, cycles)
+        return _serve_snapshot({**source, "requested_lang": lang, "fallback_lang": "english",
+                                "ui": get_ui_translations(lang)}, latest, "pending")
     return _serve_snapshot({
         "status": "success", "cycle_id": None,
         "date": "Translation pending",
@@ -842,7 +863,7 @@ def _cycle_digest(db, cycle_id):
     return row.content_json
 
 
-async def _fetch_bootstrap_data(category, country, lang, db, translation_engine=None, cycle_id=None):
+async def _fetch_bootstrap_data(category, country, lang, db, translation_engine=None, cycle_id=None, *, cache_only=False):
     """Build a reader payload from one published digest."""
     translation_engine = translation_engine or translator
     latest_digest_content = _cycle_digest(db, cycle_id)
@@ -1152,7 +1173,10 @@ async def _fetch_bootstrap_data(category, country, lang, db, translation_engine=
         # Ads, papers and articles are plain dictionaries now. Free the
         # database connection before waiting for the translation providers.
         db.close()
-        results = await translation_engine.translate_stories(list(canonical.values()), lang)
+        if cache_only:
+            results = await translation_engine.translate_stories(list(canonical.values()), lang, cache_only=True)
+        else:
+            results = await translation_engine.translate_stories(list(canonical.values()), lang)
         by_key = dict(zip(canonical, results))
         translated = [by_key.get((story.get("id"), story.get("title")), story) for story in stories]
         translation_complete = translation_complete and len(translated) == len(stories)
@@ -2890,6 +2914,11 @@ async def _update_student_cache_if_needed(db: Session, force: bool = False, coun
         category_counts["All Updates"] += 1
         if "Scholarship" in cat: scholarship_count += 1
 
+    previous_key = f"uniarc:student:last:v1:{country_key}"
+    if not processed_articles and local_only:
+        previous = await redis_cache.get(previous_key)
+        if previous and previous.get("articles"):
+            return {**previous, "local_only": True, "previous_edition": True}
     if not processed_articles and target_name == "Global":
         from src.collectors.student_feeds import education_articles
 
@@ -2935,8 +2964,15 @@ async def _update_student_cache_if_needed(db: Session, force: bool = False, coun
     
     if local_only:
         newer = await redis_cache.get(redis_key)
-        if newer and not newer.get("local_only"):
+        if newer and newer.get("articles") and not newer.get("local_only"):
             return newer
+    # Preserve a nonempty edition per country. Never renew it on a fallback hit.
+    if processed_articles:
+        await redis_cache.set(previous_key, new_cache, ttl=3600)
+    else:
+        previous = await redis_cache.get(previous_key)
+        if previous and previous.get("articles"):
+            return {**previous, "local_only": True, "previous_edition": True}
     await redis_cache.set(redis_key, new_cache, ttl=1800 if processed_articles else 60)
     return new_cache
 

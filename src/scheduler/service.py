@@ -3,7 +3,7 @@ import os
 import signal
 from contextlib import contextmanager
 from pathlib import Path
-from threading import Event
+from threading import Event, Timer
 
 from loguru import logger
 from sqlalchemy import text
@@ -43,8 +43,18 @@ def run_service(startup_tasks):
         except OSError as exc:
             logger.warning("Could not lower scheduler priority: {}", exc)
     stopping = Event()
+    def request_stop(*_):
+        if stopping.is_set():
+            return
+        stopping.set()
+        # A blocking SDK or executor thread cannot be cancelled by asyncio.
+        # Give transactions time to unwind before the service manager's kill.
+        watchdog = Timer(45, os._exit, args=(1,))
+        watchdog.daemon = True
+        watchdog.start()
+
     for sig in (signal.SIGINT, signal.SIGTERM):
-        signal.signal(sig, lambda *_: stopping.set())
+        signal.signal(sig, request_stop)
     with scheduler_lease() as connection:
         init_db()
         initialize_firebase()
@@ -52,7 +62,7 @@ def run_service(startup_tasks):
         if stopping.is_set():
             return
         clock = ScheduleClock()
-        scheduler = start_scheduler()
+        scheduler = start_scheduler(stopping=stopping)
         logger.info("Standalone scheduler started, pid={}", os.getpid())
         try:
             while scheduler.running and not stopping.is_set():

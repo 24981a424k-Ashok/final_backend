@@ -3,7 +3,8 @@ import json
 import os
 import re
 from collections import OrderedDict
-from http.server import BaseHTTPRequestHandler, HTTPServer
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from threading import BoundedSemaphore, Lock
 
 import ctranslate2
 import sentencepiece as sp
@@ -82,6 +83,12 @@ def generate(lang, texts):
             for parts in chunks]
 
 
+# Health checks must not queue behind inference. Serialize access to the
+# model and its LRU cache, and cap queued translations on a small VPS.
+_slots = BoundedSemaphore(4)
+_inference = Lock()
+
+
 class Handler(BaseHTTPRequestHandler):
     timeout = 5
 
@@ -101,7 +108,13 @@ class Handler(BaseHTTPRequestHandler):
             if not isinstance(texts, list) or not 1 <= len(texts) <= 24 or any(
                     not isinstance(t, str) or not t.strip() or len(t) > 8192 for t in texts):
                 raise ValueError()
-            result = json.dumps({"results": generate(lang, texts)}).encode()
+            if not _slots.acquire(blocking=False):
+                return self.send_error(503, "Translation queue full")
+            try:
+                with _inference:
+                    result = json.dumps({"results": generate(lang, texts)}).encode()
+            finally:
+                _slots.release()
         except (TypeError, ValueError, KeyError):
             return self.send_error(422)
         except RuntimeError:
@@ -113,5 +126,5 @@ class Handler(BaseHTTPRequestHandler):
         self.wfile.write(result)
 
 
-HTTPServer.request_queue_size = 32
-HTTPServer(("0.0.0.0", 8090), Handler).serve_forever()
+ThreadingHTTPServer.request_queue_size = 32
+ThreadingHTTPServer(("0.0.0.0", 8090), Handler).serve_forever()

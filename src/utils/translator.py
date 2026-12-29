@@ -718,7 +718,7 @@ class NewsTranslator:
             db.rollback()
         return False
 
-    async def translate_stories(self, stories: List[Dict[str, Any]], target_lang: str) -> List[Dict[str, Any]]:
+    async def translate_stories(self, stories: List[Dict[str, Any]], target_lang: str, *, cache_only=False) -> List[Dict[str, Any]]:
         if not stories or normalize_language(target_lang) == "english":
             return stories
         unique = {}
@@ -728,7 +728,10 @@ class NewsTranslator:
             order.append(key)
             unique.setdefault(key, dict(story))
         node = {"stories": list(unique.values())}
-        await self.translate_node_bulk(node, target_lang)
+        if cache_only:
+            await self.translate_node_bulk(node, target_lang, cache_only=True)
+        else:
+            await self.translate_node_bulk(node, target_lang)
         result = []
         for original, key in zip(stories, order):
             translated = unique[key]
@@ -748,7 +751,7 @@ class NewsTranslator:
             logger.warning("Local translation unavailable (%s)", type(exc).__name__)
             return {}
 
-    async def translate_node_bulk(self, node_data: Dict[str, Any], target_lang: str) -> Dict[str, Any]:
+    async def translate_node_bulk(self, node_data: Dict[str, Any], target_lang: str, *, cache_only=False) -> Dict[str, Any]:
         """Mark and cache only complete translations, using request indexes to correlate stories."""
         target_lang = normalize_language(target_lang).capitalize()
         stories = node_data.get("stories", [])
@@ -790,7 +793,7 @@ class NewsTranslator:
             logger.warning("Translation cache read failed (%s)", type(exc).__name__)
 
         missing = [item for item in items if item[2] and not item[1]["is_translated"]]
-        if not missing:
+        if cache_only or not missing:
             return node_data
         local_indic = local_mt.local_only() and not local_international
         # IndicTrans2 serves one batch at a time. Avoid burning a second
