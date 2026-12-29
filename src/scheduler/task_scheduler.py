@@ -188,6 +188,7 @@ async def _run_news_cycle():
         logger.info("Step 4: AI Analysis")
         with SessionLocal() as db:
             analyzer = LLMAnalyzer()
+            analyzer.cycle_deadline = asyncio.get_running_loop().time() + 180
             unanalyzed = db.query(VerifiedNews).options(defer(VerifiedNews.translation_cache)).filter(
                 VerifiedNews.impact_score.is_(None)).all()
             

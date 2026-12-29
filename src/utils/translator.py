@@ -792,7 +792,10 @@ class NewsTranslator:
         missing = [item for item in items if item[2] and not item[1]["is_translated"]]
         if not missing:
             return node_data
-        semaphore = asyncio.Semaphore(2 if local_mt.local_only() else 5)
+        local_indic = local_mt.local_only() and not local_international
+        # IndicTrans2 serves one batch at a time. Avoid burning a second
+        # request's timeout while waiting behind the first.
+        semaphore = asyncio.Semaphore(1 if local_indic else 2 if local_international else 5)
 
         async def translate_field(value):
             if isinstance(value, list):
@@ -871,16 +874,13 @@ class NewsTranslator:
                         results[index] = {key: translated[key] for key in source}
                 return results
 
-        batches = [missing[index:index + 4] for index in range(0, len(missing), 4)]
-        translations = {
-            key: value for batch in await asyncio.gather(*(translate_batch(batch) for batch in batches))
-            for key, value in batch.items()
-        }
+        size = 2 if local_indic else 4
+        batches = [missing[index:index + size] for index in range(0, len(missing), size)]
 
-        def save_cache():
+        def save_cache(batch, translations):
             external = {}
             with SessionLocal() as db:
-                for index, story, _, fingerprint in missing:
+                for index, story, _, fingerprint in batch:
                     fields = translations.get(index)
                     if fields is None:
                         continue
@@ -899,13 +899,25 @@ class NewsTranslator:
             if external:
                 self._save_external_cache(external)
 
-        try:
-            await asyncio.to_thread(save_cache)
-        except Exception as exc:
-            logger.warning("Translation cache write failed (%s)", type(exc).__name__)
-        for index, story, _, _ in missing:
-            if index in translations:
-                self._apply_translation(story, translations[index], False)
+        async def translate_and_store(batch):
+            translations = await translate_batch(batch)
+            if not translations:
+                return
+            # Commit each complete batch before the next provider call.
+            # A deadline must not discard completed work for this edition.
+            try:
+                await asyncio.to_thread(save_cache, batch, translations)
+            except Exception as exc:
+                logger.warning("Translation cache write failed (%s)", type(exc).__name__)
+            for index, story, _, _ in batch:
+                if index in translations:
+                    self._apply_translation(story, translations[index], False)
+
+        if local_indic:
+            for batch in batches:
+                await translate_and_store(batch)
+        else:
+            await asyncio.gather(*(translate_and_store(batch) for batch in batches))
         return node_data
 
     async def _do_translate(self, items: List[Dict[str, str]], target_lang: str, node_title: str = "") -> Dict[str, Any]:

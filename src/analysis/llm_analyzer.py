@@ -1,4 +1,6 @@
 import os
+import time
+from email.utils import parsedate_to_datetime
 import json
 from loguru import logger
 import asyncio
@@ -11,6 +13,8 @@ from src.config.settings import OPENAI_API_KEY, GROQ_API_KEY, TRANSLATION_KEYS, 
 # logger = logging.getLogger(__name__) # Removed standard logging
 
 class LLMAnalyzer:
+    # Keep provider backoff across scheduler cycles in this process.
+    _cooldowns = {}
     def __init__(self):
         # 1. Gather unique non-empty keys from settings pools
         self.openai_keys = list(dict.fromkeys([k for k in settings.OPENAI_API_KEYS if k]))
@@ -18,7 +22,7 @@ class LLMAnalyzer:
         
         # 2. Key Status Tracking (To prevent spamming dead/limited keys)
         # { "key_string": {"status": "active"|"cooled_down"|"dead", "retry_after": timestamp} }
-        self._key_status = {}
+        self._key_status = self._cooldowns
         
         if not self.openai_keys and not self.groq_keys:
             logger.warning("All LLM API Keys missing! LLM analysis will be skipped/mocked.")
@@ -90,16 +94,35 @@ class LLMAnalyzer:
         
         return content
 
-    def _mark_key_limited(self, key, is_dead=False):
-        """Marks a key as rate-limited or dead (quota exceeded)."""
-        import time
-        if is_dead:
-            logger.error(f"LLM Key marked as DEAD (Insufficient Quota).")
-            self._key_status[key] = {"status": "dead", "retry_after": 0}
+    @staticmethod
+    def _limit_delay(exc):
+        status = getattr(exc, "status_code", None)
+        msg = (str(getattr(exc, "code", "")) + " " + str(exc)).lower()
+        if status in (401, 402) or any(x in msg for x in (
+            "insufficient_quota", "quota exceeded", "exceeded your current quota",
+            "billing_hard_limit", "invalid_api_key", "payment required",
+        )):
+            delay = 3600
+        elif status == 429 or any(x in msg for x in (
+            "429", "rate limit", "rate_limit", "too many requests", "throttle", "quota",
+        )):
+            delay = 30
         else:
-            # Standard 429 cooldown: 30 seconds
-            retry_after = time.time() + 30
-            self._key_status[key] = {"status": "cooled_down", "retry_after": retry_after}
+            return None
+        headers = getattr(getattr(exc, "response", None), "headers", {})
+        value = headers.get("retry-after") or headers.get("Retry-After")
+        if value:
+            try:
+                seconds = float(value) if str(value).isdecimal() else parsedate_to_datetime(value).timestamp() - time.time()
+                delay = max(delay, seconds)
+            except (ValueError, TypeError, OverflowError, OSError):
+                pass
+        return delay
+
+    def _mark_key_limited(self, key, is_dead=False, delay=30):
+        until = time.time() + (max(3600, delay) if is_dead else delay)
+        prior = self._key_status.get(key, {}).get("retry_after", 0)
+        self._key_status[key] = {"status": "cooled_down", "retry_after": max(prior, until)}
 
     async def _get_async_client(self, provider="openai", index=0, key=None):
         """Get an Async OpenAI/Groq client for rotation."""
@@ -111,9 +134,9 @@ class LLMAnalyzer:
             target_key = keys[index % len(keys)]
             
         if provider == "openai":
-            return AsyncOpenAI(api_key=target_key)
+            return AsyncOpenAI(max_retries=0, api_key=target_key)
         elif provider == "groq":
-            return AsyncOpenAI(api_key=target_key, base_url="https://api.groq.com/openai/v1")
+            return AsyncOpenAI(max_retries=0, api_key=target_key, base_url="https://api.groq.com/openai/v1")
         return None
 
     async def analyze_batch(self, articles: List[Dict[str, str]], is_sports: bool = False) -> List[Dict[str, Any]]:
@@ -123,10 +146,28 @@ class LLMAnalyzer:
         """
         if not articles: return []
         
-        # Launch all articles as independent tasks
-        tasks = [self._analyze_single_robust(a, i, is_sports) for i, a in enumerate(articles)]
-        results = await asyncio.gather(*tasks)
-        return results
+        # One deadline per analyzer (the scheduler shares it between sports
+        # and general news). Preserve input order and never invent a summary.
+        loop = asyncio.get_running_loop()
+        deadline = getattr(self, "cycle_deadline", loop.time() + 180)
+        results = [None] * len(articles)
+        queue = iter(enumerate(articles))
+
+        async def work():
+            for i, article in queue:
+                if loop.time() >= deadline:
+                    break
+                results[i] = await self._analyze_single_robust(article, i, is_sports)
+
+        try:
+            async with asyncio.timeout_at(deadline):
+                async with asyncio.TaskGroup() as group:
+                    for _ in range(min(6, len(articles))):
+                        group.create_task(work())
+        except TimeoutError:
+            logger.warning("Analysis deadline reached. Keeping completed results.")
+        return [result if result is not None else self._mock_analysis(a["title"])
+                for result, a in zip(results, articles)]
 
     async def _analyze_single_robust(self, article: Dict[str, str], index: int, is_sports: bool) -> Dict[str, Any]:
         """Analyzes a single article with local retry/rotation across the entire key pool."""
@@ -135,44 +176,34 @@ class LLMAnalyzer:
             # We alternate starting preference to balance load
             pref = "groq" if self.groq_keys else "openai"
             
-            # Total attempts: Number of available keys across all providers
-            max_attempts = len(self.openai_keys) + len(self.groq_keys)
+            max_attempts = min(2, len(self.openai_keys) + len(self.groq_keys))
             if max_attempts == 0: return self._mock_analysis(article["title"])
 
             for attempt in range(max_attempts):
                 # Spread load by using (index + attempt) as the starting point in the key pool
                 provider, key_idx, key = self._get_best_key(pref, preferred_index=(index + attempt))
                 if not key:
-                    # All keys in current preference failed, jitter and switch preference
-                    await asyncio.sleep(0.5)
-                    pref = "groq" if pref == "openai" else "openai" 
-                    continue
+                    # Both pools have already been checked. Never wait once per key.
+                    break
 
                 client = await self._get_async_client(provider, key_idx, key)
+                client = client.with_options(max_retries=0)
                 try:
-                    if is_sports:
-                        res = await self._analyze_sports_single(article, client)
-                    else:
-                        res = await self._analyze_single(article, client)
-                    await client.close()
-                    return res
+                    async with asyncio.timeout(20):
+                        if is_sports:
+                            return await self._analyze_sports_single(article, client)
+                        return await self._analyze_single(article, client)
                 except Exception as e:
-                    try: await client.close()
-                    except: pass
                     
-                    error_msg = str(e).lower()
-                    is_rate = any(word in error_msg for word in ["429", "rate limit", "rate_limit", "throttle", "too many requests"]) and "insufficient_quota" not in error_msg and "quota exceeded" not in error_msg
-                    is_quota = not is_rate and any(word in error_msg for word in ["quota", "insufficient", "spend", "invalid", "deactivated", "disabled", "revoked", "billing"])
-                    
-                    if is_quota or is_rate:
-                        self._mark_key_limited(key, is_dead=is_quota)
-                        logger.warning(f"Key Rotation: {provider} key #{key_idx+1} {'DEAD' if is_quota else 'LIMITED'}. Rotating...")
-                        await asyncio.sleep(1) # Small jitter
-                        continue 
-                    
-                    logger.error(f"Analysis critical failure for '{article['title'][:40]}' on {provider} key #{key_idx+1}: {e}")
-                    # For non-rate errors, we still try next key
-                    continue
+                    delay = self._limit_delay(e)
+                    if delay is not None:
+                        self._mark_key_limited(key, delay=delay)
+                        logger.warning("Provider {} paused for {} seconds", provider, delay)
+                        continue
+                    self._mark_key_limited(key)
+                    logger.warning("Analysis provider unavailable: {}", type(e).__name__)
+                finally:
+                    await client.close()
             
             return self._mock_analysis(article["title"])
 
@@ -302,7 +333,7 @@ IMPORTANT: Output ONLY valid JSON.
             
             return result
         except Exception as e:
-            if "quota" in str(e).lower() or "429" in str(e):
+            if self._limit_delay(e) is not None:
                 raise e
             logger.error(f"Sports analysis failed for '{title}': {e}")
             return self._mock_analysis(title)
@@ -380,7 +411,7 @@ IMPORTANT: Output ONLY valid JSON.
             result["country"] = result.get("primary_geography") or "Global"
             return result
         except Exception as e:
-            if "quota" in str(e).lower() or "429" in str(e):
+            if self._limit_delay(e) is not None:
                 raise e
             # Perfection: Downgrade to Warning so user doesn't see "ERROR" spam
             # The system already has a robust fallback (mock_analysis)
@@ -400,14 +431,12 @@ IMPORTANT: Output ONLY valid JSON.
 
     async def _analyze_premium_single_robust(self, article: Dict[str, str], index: int) -> Dict[str, Any]:
         async with self.semaphore:
-            max_attempts = len(self.openai_keys) + len(self.groq_keys)
+            max_attempts = min(2, len(self.openai_keys) + len(self.groq_keys))
             pref = "openai" # Business intel prefers GPT-4o
             
             for attempt in range(max_attempts):
                 provider, key_idx, key = self._get_best_key(pref)
-                if not key:
-                    await asyncio.sleep(1)
-                    continue
+                if not key: break
                 
                 client = await self._get_async_client(provider, key_idx, key)
                 try:
@@ -417,11 +446,10 @@ IMPORTANT: Output ONLY valid JSON.
                 except Exception as e:
                     try: await client.close()
                     except: pass
-                    error_msg = str(e).lower()
-                    is_rate = any(word in error_msg for word in ["429", "rate limit", "rate_limit", "throttle", "too many requests"])
-                    is_quota = not is_rate and any(word in error_msg for word in ["quota", "insufficient", "spend", "invalid", "deactivated", "disabled", "revoked", "limit", "billing"])
-                    if is_quota or is_rate:
-                        self._mark_key_limited(key, is_dead=is_quota)
+                    delay = self._limit_delay(e)
+                    if delay is not None:
+                        self._mark_key_limited(key, delay=delay)
+                        logger.warning("Provider {} paused for {} seconds", provider, delay)
                         continue
                     logger.error(f"Premium analysis failed: {e}")
                     continue
@@ -454,7 +482,7 @@ IMPORTANT: Output ONLY valid JSON.
             
             return json.loads(raw_content)
         except Exception as e:
-            if "quota" in str(e).lower() or "429" in str(e): raise e
+            if self._limit_delay(e) is not None: raise e
             raise e
 
     def _mock_premium_business(self, title: str) -> Dict[str, Any]:
@@ -485,14 +513,12 @@ IMPORTANT: Output ONLY valid JSON.
 
     async def get_completion(self, system_prompt: str, user_prompt: str, temperature: float = 0.7) -> str:
         """Generic completion method with robust pool rotation."""
-        max_attempts = len(self.openai_keys) + len(self.groq_keys)
+        max_attempts = min(2, len(self.openai_keys) + len(self.groq_keys))
         if max_attempts == 0: return "AI analysis unavailable."
 
         for attempt in range(max_attempts):
             provider, idx, key = self._get_best_key()
-            if not key:
-                await asyncio.sleep(1)
-                continue
+            if not key: break
                 
             client = await self._get_async_client(provider, idx, key)
             try:
@@ -512,11 +538,10 @@ IMPORTANT: Output ONLY valid JSON.
             except Exception as e:
                 try: await client.close()
                 except: pass
-                error_msg = str(e).lower()
-                is_rate = any(word in error_msg for word in ["429", "rate limit", "rate_limit", "throttle", "too many requests"]) and "insufficient_quota" not in error_msg and "quota exceeded" not in error_msg
-                is_quota = not is_rate and any(word in error_msg for word in ["quota", "insufficient", "spend", "invalid", "deactivated", "disabled", "revoked", "billing"])
-                if is_quota or is_rate:
-                    self._mark_key_limited(key, is_dead=is_quota)
+                delay = self._limit_delay(e)
+                if delay is not None:
+                    self._mark_key_limited(key, delay=delay)
+                    logger.warning("Provider {} paused for {} seconds", provider, delay)
                     continue
                 logger.error(f"Completion failed: {e}")
                 continue

@@ -700,6 +700,9 @@ async def _refresh_requested_feed(category, country, lang, latest, prior_cycle, 
 
 
 async def refresh_localized_bootstrap(category, country, lang, cycle_id, translation_engine=None):
+    from src.utils.local_mt import local_only
+    budget = 240 if local_only() else 90
+    owned_lock = None
     key = _snapshot_key(category, country, lang)
     job = (key, cycle_id)
     with _bootstrap_jobs_lock:
@@ -719,16 +722,18 @@ async def refresh_localized_bootstrap(category, country, lang, cycle_id, transla
             if redis_cache.is_active and redis_cache.redis_client is not None:
                 lease = hashlib.sha256((key + ":" + cycle_id).encode()).hexdigest()
                 try:
-                    acquired = await asyncio.wait_for(asyncio.to_thread(
-                        redis_cache.redis_client.set, "uniarc:warm:" + lease, "1", nx=True, ex=105
-                    ), timeout=4)
+                    lock = redis_cache.redis_client.lock("uniarc:warm:" + lease,
+                                                         timeout=budget + 15, thread_local=False)
+                    acquired = await asyncio.wait_for(
+                        asyncio.to_thread(lock.acquire, blocking=False), timeout=4)
                     if not acquired:
                         return False
+                    owned_lock = lock
                 except Exception as exc:
                     logger.warning("Using local translation lock (%s)", type(exc).__name__)
             rows = await asyncio.wait_for(
                 _fetch_bootstrap_data(category, country, lang, db, translation_engine, cycle_id),
-                timeout=90,
+                timeout=budget,
             )
         if not rows.pop("_translation_complete", False) or not _dashboard_localized(rows["digest"]):
             logger.warning("Keeping previous %s dashboard because the new translation is incomplete", lang)
@@ -757,6 +762,11 @@ async def refresh_localized_bootstrap(category, country, lang, cycle_id, transla
     finally:
         with _bootstrap_jobs_lock:
             _bootstrap_jobs.discard(job)
+        if owned_lock is not None:
+            try:
+                await asyncio.wait_for(asyncio.to_thread(owned_lock.release), timeout=4)
+            except Exception as exc:
+                logger.warning("Warm lease will expire ({})", type(exc).__name__)
 
 
 async def warm_localized_dashboards(db, translation_engine, initial_languages):
@@ -788,8 +798,14 @@ async def warm_localized_dashboards(db, translation_engine, initial_languages):
 
     tasks = [asyncio.create_task(warm(scope)) for scope in jobs]
     try:
-        async with asyncio.timeout(150):
-            return all(await asyncio.gather(*tasks))
+        async with asyncio.timeout(300 if local_only() else 150):
+            results = await asyncio.gather(*tasks)
+            if not local_only() or all(results):
+                return all(results)
+            # A reader may already be warming the same scope. Check stored
+            # snapshots first and retry only unfinished work, once.
+            await asyncio.sleep(2)
+            return all(await asyncio.gather(*(warm(scope) for scope, ok in zip(jobs, results) if not ok)))
     except TimeoutError:
         return False
 

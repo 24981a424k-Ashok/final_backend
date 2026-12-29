@@ -7,7 +7,37 @@ from datetime import datetime
 sys.path.append(os.getcwd())
 
 from src.database.models import SessionLocal, BreakingNews, VerifiedNews
-from sqlalchemy import func
+from sqlalchemy import text
+
+
+def _repair_postgres(session):
+    # Match the legacy newest-ID rule without loading ORM objects or their
+    # translation caches. Both operations commit together.
+    removed = session.execute(text("""
+        WITH ranked AS (
+            SELECT id, row_number() OVER (
+                PARTITION BY coalesce(breaking_headline, '') ORDER BY id DESC
+            ) AS position
+            FROM breaking_news
+        )
+        DELETE FROM breaking_news AS b USING ranked
+        WHERE ranked.id = b.id AND ranked.position > 1
+    """))
+    changed = session.execute(text("""
+        WITH ages AS (
+            SELECT b.id, greatest(0, floor(extract(epoch FROM
+              (:now - coalesce(v.published_at, b.created_at))) / 60))::integer AS minutes
+            FROM breaking_news AS b
+            LEFT JOIN verified_news AS v ON v.id = b.verified_news_id
+            WHERE coalesce(v.published_at, b.created_at) IS NOT NULL
+        )
+        UPDATE breaking_news AS b SET recency_minutes = ages.minutes,
+            last_updated = :now
+        FROM ages WHERE b.id = ages.id AND b.recency_minutes IS DISTINCT FROM ages.minutes
+    """), {"now": datetime.utcnow()})
+    session.commit()
+    logger.info("Startup repair removed %s duplicates and refreshed %s timestamps",
+                removed.rowcount, changed.rowcount)
 
 # Configure Logging
 logging.basicConfig(level=logging.INFO, format='%(asctime)s - %(levelname)s - %(message)s')
@@ -16,6 +46,8 @@ logger = logging.getLogger(__name__)
 def fix_data():
     session = SessionLocal()
     try:
+        if session.get_bind().dialect.name == "postgresql":
+            return _repair_postgres(session)
         # 1. Fix Repetition (Deduplication) FIRST
         logger.info("Checking for duplicates...")
         unique_titles = set()
