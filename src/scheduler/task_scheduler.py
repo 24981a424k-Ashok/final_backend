@@ -80,7 +80,8 @@ async def _run_news_cycle():
         async def fetch_api():
             try:
                 collector = NewsCollector()
-                return await asyncio.to_thread(collector.fetch_recent_news)
+                count = await asyncio.to_thread(collector.fetch_recent_news)
+                return count, getattr(collector, "last_fetch_status", "completed")
             except Exception as e:
                 logger.error(f"NewsAPI Collector failed: {e}")
                 return None
@@ -99,7 +100,8 @@ async def _run_news_cycle():
         async def fetch_twitter():
             try:
                 collector = TwitterCollector()
-                return await asyncio.to_thread(collector.fetch_top_updates)
+                count = await asyncio.to_thread(collector.fetch_top_updates)
+                return count, getattr(collector, "last_fetch_status", "completed")
             except Exception as e:
                 logger.error(f"Twitter Collector failed: {e}")
                 return None
@@ -171,8 +173,8 @@ async def _run_news_cycle():
         # 2. Verify
         logger.info("Step 2: Verification")
         with SessionLocal() as db:
-            if total_count == 0 and db.query(RawNews).count() == 0:
-                logger.warning("No news collected and DB is empty. Aborting cycle.")
+            if total_count == 0 and not db.query(RawNews.id).filter(RawNews.processed.is_(False)).first():
+                logger.warning("No new articles or backlog; retaining the published edition.")
                 _set_cycle_status(last_news_cycle_status="no_articles")
                 return False
 
@@ -183,6 +185,10 @@ async def _run_news_cycle():
             verified_count = verifier.verify_batch(db, pending_ids)
             del pending_ids, verifier
             logger.info(f"Verified {verified_count} articles.")
+            if not verified_count:
+                logger.warning("No newly verified articles; retaining the published edition.")
+                _set_cycle_status(last_news_cycle_status="no_articles")
+                return False
 
         # 4. Analyze (Deep Intelligence)
         logger.info("Step 4: AI Analysis")
@@ -349,9 +355,11 @@ async def _run_news_cycle():
             for item in newly_analyzed:
                 await SmsNotifier.broadcast_breaking_news(db, item)
 
-        if "failed" in collection.values():
-            _set_cycle_status(last_news_cycle_status="collection_partial")
-            return False
+        # Source diagnostics stay available in /system/health. Only reach
+        # ready after new verification, a nonempty digest and successful delivery work.
+        failed = [name for name, state in collection.items() if state in ("failed", "partial")]
+        if failed:
+            logger.warning("Published with source warnings: {}", ", ".join(failed))
         _set_cycle_status(last_news_cycle_run=datetime.utcnow().isoformat(),
                           last_news_cycle_status="ready")
         return True

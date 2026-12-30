@@ -1,5 +1,6 @@
 import asyncio
 import os
+import logging
 
 import httpx
 
@@ -35,6 +36,38 @@ async def international_route(client, endpoint):
     return None
 
 
+async def _indic_group(client, url, code, texts, depth=0):
+    """Isolate deterministic 422s. Other failures must not fan out into retries."""
+    response = await client.post(url, json={"lang": code, "texts": texts})
+    if response.status_code != 422:
+        response.raise_for_status()
+        values = response.json()["results"]
+        if not isinstance(values, list) or len(values) != len(texts):
+            raise ValueError("incomplete translation response")
+        return [v.strip() if isinstance(v, str) else "" for v in values]
+    if len(texts) > 1:
+        mid = len(texts) // 2
+        left = await _indic_group(client, url, code, texts[:mid], depth)
+        right = await _indic_group(client, url, code, texts[mid:], depth)
+        return left + right
+
+    # The worker rejects overly long sentences. Split only at whitespace,
+    # keeping punctuation and numbers, and reject an incomplete reassembly.
+    value = texts[0]
+    if depth >= 4 or len(value) < 64:
+        return [""]
+    mid = len(value) // 2
+    choices = [i for i, c in enumerate(value) if c.isspace() and len(value)//4 <= i <= 3*len(value)//4]
+    if not choices:
+        return [""]
+    cut = min(choices, key=lambda i: (value[i-1] not in ".!?;,", abs(mid-i)))
+    parts = [value[:cut].strip(), value[cut:].strip()]
+    if not all(parts):
+        return [""]
+    results = await _indic_group(client, url, code, parts, depth+1)
+    return [" ".join(results) if all(results) else ""]
+
+
 async def translate_fields(fields, code, engine):
     endpoint = os.getenv("INDIC_URL" if code in INDIC else "MADLAD_URL")
     if not endpoint or not code:
@@ -59,7 +92,13 @@ async def translate_fields(fields, code, engine):
             url = endpoint.rstrip("/") + "/translate"
             payload = {"lang": code, "texts": group}
             if code in INDIC:
-                response = await client.post(url, json=payload)
+                try:
+                    values = await _indic_group(client, url, code, group)
+                except (httpx.HTTPError, ValueError, KeyError, TypeError) as exc:
+                    logging.getLogger(__name__).warning("Indic group unavailable (%s)", type(exc).__name__)
+                    break
+                lookup.update((s, v) for s, v in zip(group, values) if v)
+                continue
             else:
                 # A pending job is never a translation. The worker coalesces
                 # identical submissions and keeps computing after cancellation.
@@ -80,6 +119,9 @@ async def translate_fields(fields, code, engine):
             lookup.update(zip(group, results))
     output = {}
     for key, row in fields.items():
+        if any(s not in lookup for value in row.values()
+               for s in (value if isinstance(value, list) else [value])):
+            continue
         translated = {k: [lookup[s] for s in v] if isinstance(v, list) else lookup[v]
                       for k, v in row.items()}
         if engine._valid_fields(row, translated, target):

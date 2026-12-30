@@ -47,9 +47,11 @@ class TwitterCollector:
 
     def fetch_top_updates(self, limit: int = 25) -> int:
         """Fetch news from X and save to database."""
+        self.last_fetch_status = "skipped"
         if not self.client or time.monotonic() < self._resume_at:
             return 0
         
+        self.last_fetch_status = "completed"
         all_tweets = []
         try:
             # Expanded Query for major tech/news/leadership/space handles (25+ variety)
@@ -93,6 +95,7 @@ class TwitterCollector:
                         })
 
         except Exception as e:
+            self.last_fetch_status = "partial" if all_tweets else "failed"
             response = getattr(e, "response", None)
             code = getattr(response, "status_code", None)
             if code in (401, 402, 403, 429):

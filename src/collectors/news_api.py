@@ -42,6 +42,7 @@ class NewsCollector:
         Fetch news from the last 24 hours and save to DB.
         Uses key pooling to maximize quota.
         """
+        self.last_fetch_status = "failed"
         while True:
             client, active_key = self._get_best_client()
             if not client:
@@ -162,6 +163,7 @@ class NewsCollector:
 
             try:
                 saved_count = self._save_articles(all_articles)
+                self.last_fetch_status = "completed" if all_articles else "empty"
                 return saved_count
             except Exception as e:
                 logger.error(f"Error in NewsAPI collection cycle: {e}")
