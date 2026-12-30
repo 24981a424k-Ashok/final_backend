@@ -811,6 +811,31 @@ async def warm_localized_dashboards(db, translation_engine, initial_languages):
     db.close()
     jobs = sorted(scopes, key=lambda item: (item[2] not in preferred, bool(item[0] or item[1]), str(item)))
     from src.utils.local_mt import local_only
+    missing_worker = False
+    if local_only():
+        from src.utils.local_mt import INDIC, international_route
+        import httpx
+        # Check once per cycle instead of waiting for every story to time out.
+        by_code = {name: code for code, name in LANGUAGE_CODES.items()}
+        indic_jobs = [scope for scope in jobs if by_code.get(scope[2]) in INDIC]
+        international_jobs = [scope for scope in jobs if scope not in indic_jobs]
+        available_jobs = []
+        async with httpx.AsyncClient(timeout=3, trust_env=False) as client:
+            for group, name in ((indic_jobs, "INDIC_URL"), (international_jobs, "MADLAD_URL")):
+                if not group:
+                    continue
+                endpoint = os.getenv(name)
+                if name == "MADLAD_URL" and endpoint:
+                    endpoint = await international_route(client, endpoint)
+                try:
+                    if endpoint and (await client.get(endpoint.rstrip("/") + "/health")).status_code == 200:
+                        available_jobs.extend(group)
+                        continue
+                except httpx.HTTPError:
+                    pass
+                missing_worker = True
+                logger.warning("{} unavailable; keeping previous translations", name)
+        jobs = available_jobs
     semaphore = asyncio.Semaphore(1 if local_only() else 3)
 
     async def warm(scope):
@@ -822,11 +847,11 @@ async def warm_localized_dashboards(db, translation_engine, initial_languages):
         async with asyncio.timeout(300 if local_only() else 150):
             results = await asyncio.gather(*tasks)
             if not local_only() or all(results):
-                return all(results)
+                return all(results) and not missing_worker
             # A reader may already be warming the same scope. Check stored
             # snapshots first and retry only unfinished work, once.
             await asyncio.sleep(2)
-            return all(await asyncio.gather(*(warm(scope) for scope, ok in zip(jobs, results) if not ok)))
+            return all(await asyncio.gather(*(warm(scope) for scope, ok in zip(jobs, results) if not ok))) and not missing_worker
     except TimeoutError:
         return False
 

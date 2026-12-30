@@ -56,7 +56,7 @@ async def run_news_cycle():
             if not locked:
                 return False
         _set_cycle_status(last_news_cycle_attempt=datetime.utcnow().isoformat(),
-                          last_news_cycle_status="running")
+                          last_news_cycle_status="running", last_news_cycle_translation="pending")
         return await _run_news_cycle()
     except Exception:
         logger.exception("News cycle failed before completion")
@@ -285,7 +285,15 @@ async def _run_news_cycle():
             _set_cycle_status(last_news_cycle_status="no_digest")
             return False
 
-        translated = await pre_translate_top_stories()
+        # Publication succeeded. Translation availability is independent of
+        # collection and must not suppress notifications or the next run.
+        try:
+            async with asyncio.timeout(315):
+                translated = await pre_translate_top_stories()
+        except Exception as exc:
+            logger.warning("Translation pending ({})", type(exc).__name__)
+            translated = False
+        _set_cycle_status(last_news_cycle_translation="ready" if translated else "pending")
 
         # 6. Deliver
         logger.info("Step 6: Delivering Intelligence Notifications")
@@ -340,10 +348,6 @@ async def _run_news_cycle():
 
             for item in newly_analyzed:
                 await SmsNotifier.broadcast_breaking_news(db, item)
-
-        if not translated:
-            _set_cycle_status(last_news_cycle_status="translation_pending")
-            return False
 
         if "failed" in collection.values():
             _set_cycle_status(last_news_cycle_status="collection_partial")

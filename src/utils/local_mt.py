@@ -11,6 +11,30 @@ def local_only():
     return os.getenv("TRANSLATION_MODE", "legacy") != "legacy"
 
 
+_preferred_tunnel = None
+
+
+async def international_route(client, endpoint):
+    """Probe only the private UNIARC forwards. Never send text to an unresponsive port."""
+    global _preferred_tunnel
+    if endpoint.rstrip("/") != "http://127.0.0.1:18091":
+        return endpoint
+    routes = [f"http://127.0.0.1:{port}" for port in (18091, 18093, 18094)]
+    if _preferred_tunnel in routes:
+        routes.remove(_preferred_tunnel)
+        routes.insert(0, _preferred_tunnel)
+    for route in routes:
+        try:
+            reply = await client.get(route + "/health", timeout=1.5, follow_redirects=False)
+            if reply.status_code == 200 and "BaseHTTP" in reply.headers.get("server", ""):
+                _preferred_tunnel = route
+                return route
+        except httpx.HTTPError:
+            continue
+    _preferred_tunnel = None
+    return None
+
+
 async def translate_fields(fields, code, engine):
     endpoint = os.getenv("INDIC_URL" if code in INDIC else "MADLAD_URL")
     if not endpoint or not code:
@@ -26,6 +50,10 @@ async def translate_fields(fields, code, engine):
     pending = [s for s in texts if s not in lookup]
     async with httpx.AsyncClient(timeout=httpx.Timeout(40, connect=2), trust_env=False) as client:
         deadline = asyncio.get_running_loop().time() + 36
+        if pending and code not in INDIC:
+            endpoint = await international_route(client, endpoint)
+            if not endpoint:
+                return {}
         for start in range(0, len(pending), 24):
             group = pending[start:start+24]
             url = endpoint.rstrip("/") + "/translate"
@@ -39,7 +67,7 @@ async def translate_fields(fields, code, engine):
                     async with asyncio.timeout_at(deadline):
                         while True:
                             response = await client.post(
-                                url, json=payload, headers={"Prefer": "respond-async"})
+                                url, json=payload, headers={"Prefer": "respond-async"}, timeout=5)
                             if response.status_code != 202:
                                 break
                             await asyncio.sleep(2)

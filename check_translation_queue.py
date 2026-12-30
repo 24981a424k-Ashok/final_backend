@@ -27,6 +27,24 @@ async def main():
         result = await translate_fields({1: {"title": "Hello"}}, "fr", Engine())
         assert result == {1: {"title": "Bonjour"}} and post.await_count == 2
         assert all(c.kwargs["headers"]["Prefer"] == "respond-async" for c in post.await_args_list)
+    from src.utils import local_mt
+    with patch.dict(os.environ, MADLAD_URL="http://127.0.0.1:18091"):
+        local_mt._preferred_tunnel = None
+        healthy = httpx.Response(200, headers={"Server":"BaseHTTP/0.6 Python"})
+        with patch.object(httpx.AsyncClient, "get", side_effect=[httpx.ReadTimeout("stale"), healthy]), \
+             patch.object(httpx.AsyncClient, "post", return_value=responses[1]) as post:
+            assert await translate_fields({1: {"title":"Hello"}}, "fr", Engine()) == {1: {"title":"Bonjour"}}
+            assert post.call_args.args[0] == "http://127.0.0.1:18093/translate"
+        with patch.object(httpx.AsyncClient, "get", side_effect=httpx.ConnectError("offline")), \
+             patch.object(httpx.AsyncClient, "post") as post:
+            assert await translate_fields({1: {"title":"Hello"}}, "fr", Engine()) == {}
+            post.assert_not_awaited()
+        with patch.object(httpx.AsyncClient, "get", return_value=healthy), \
+             patch.object(httpx.AsyncClient, "post", return_value=responses[1]) as post:
+            await translate_fields({1: {"title":"Hello"}}, "fr", Engine())
+            assert post.call_args.args[0] == "http://127.0.0.1:18091/translate"
+        local_mt._preferred_tunnel = None
+    print("PASS stale primary, private alternate, total outage, recovery")
     gate = asyncio.Event()
     stories = [{"id": 11, "title": "Hello"}]
     translated = [{"id": 11, "title": "Bonjour", "is_translated": True}]

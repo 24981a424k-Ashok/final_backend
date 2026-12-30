@@ -196,7 +196,7 @@ def system_health():
     from datetime import datetime
     from src.database.models import SessionLocal, VerifiedNews, SystemConfig, engine
 
-    cycle_keys = ("last_news_cycle_run", "last_news_cycle_attempt", "last_news_cycle_status", "last_news_cycle_collection")
+    cycle_keys = ("last_news_cycle_run", "last_news_cycle_attempt", "last_news_cycle_status", "last_news_cycle_collection", "last_news_cycle_translation")
     settings = {}
     count = 0
     last_id, created = None, None
@@ -227,6 +227,7 @@ def system_health():
             "last_run": settings.get("last_news_cycle_run", "Never"),
             "last_attempt": settings.get("last_news_cycle_attempt"),
             "status": state,
+            "translation": settings.get("last_news_cycle_translation", "unknown"),
             "collection": json.loads(settings.get("last_news_cycle_collection") or "{}"),
             "interval": "15 Minutes",
         },
