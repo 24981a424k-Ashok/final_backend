@@ -1,4 +1,4 @@
-"""Batch overlapping reads of identical public English feeds within one event loop."""
+"""Batch overlapping reads of identical public feeds within one event loop."""
 import asyncio
 from urllib.parse import parse_qsl
 
@@ -27,7 +27,10 @@ def _key(scope):
                     b"content-length", b"transfer-encoding") or name.startswith(b"if-"):
             return None
     for name, value in parse_qsl(query.decode("latin1"), keep_blank_values=True):
-        if name not in _PUBLIC[path] or (name == "lang" and value != "english"):
+        # A localized Home snapshot is public and keyed by the entire raw
+        # query, including country and language. Other translated pages
+        # can have request-specific pending state, so exclude those.
+        if name not in _PUBLIC[path] or (name == "lang" and value != "english" and path != "/api/v2/bootstrap"):
             return None
     headers = tuple((k, v) for k, v in scope["headers"] if k not in _TRANSPORT)
     return asyncio.get_running_loop(), path, query, headers
@@ -101,7 +104,7 @@ class PublicReadBatch:
             # new edition, moderation action or maintenance change immediately.
             # Keep low-traffic reads fast. When a batch is queued or other
             # reads are active, coalesce overlapping work before database access.
-            await asyncio.sleep(0.120 if key[0] in self.limits or len(self.pending) > 1 else 0.005)
+            await asyncio.sleep(0.025 if key[0] in self.limits or len(self.pending) > 1 else 0.005)
             del self.pending[key]
             await self._bounded(scope, receive, forward)
         finally:

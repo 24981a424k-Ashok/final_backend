@@ -61,7 +61,7 @@ _ADDITIONAL_ALIASES = {
     "gb": {"united kingdom", "great britain"},
     "ae": {"united arab emirates", "abu dhabi"},
 }
-GNEWS_COUNTRIES = tuple(code for code in COUNTRY_REGISTRY if code != "ae")
+GNEWS_COUNTRIES = tuple(code for code in COUNTRY_REGISTRY if code != "qa")
 RSS_SOURCE_COUNTRIES = {
     "nhk-japan": "jp", "guardian-uk": "gb", "bbc-news": "gb", "bbc-world": "gb",
     "bbc-sports": "gb", "tagesschau-de": "de", "lemonde-fr": "fr", "kommersant-ru": "ru",

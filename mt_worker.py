@@ -35,10 +35,40 @@ def reverse(choices):
     return [tgt.decode(r.hypotheses[0]) if len(r.hypotheses[0]) < 319 else "" for r in results]
 
 
+def indic_parts(sentence):
+    # Split before inference using the actual tokenizer. Keep numbers, names
+    # and punctuation intact. Never truncate an unsplittable token.
+    stack = [sentence]
+    pieces = []
+    while stack:
+        part = stack.pop()
+        if len(src.encode(part, out_type=str)) <= 248:
+            pieces.append(part)
+            continue
+        spaces = [m for m in re.finditer(r"\s+", part)
+                  if len(part) // 5 <= m.start() <= 4 * len(part) // 5]
+        if not spaces or len(stack) + len(pieces) >= 63:
+            return []
+        cut = min(spaces, key=lambda m: (part[m.start()-1] not in ";,:.!?",
+                                         abs(m.start() - len(part) // 2)))
+        stack.extend((part[cut.end():], part[:cut.start()]))
+    return pieces
+
+
 def generate(lang, texts):
     # Split long articles on sentence boundaries. Reject oversized sentences
     # and unfinished outputs instead of silently storing truncated content.
     chunks = [re.split(r"(?<=[.!?])\s+", s.strip()) for s in texts]
+    if indic:
+        for i, sentences in enumerate(chunks):
+            parts = []
+            for sentence in sentences:
+                split = indic_parts(sentence)
+                if not split or len(parts) + len(split) > 256:
+                    parts = []
+                    break
+                parts.extend(split)
+            chunks[i] = parts
     if sum(map(len, chunks)) > 256:
         raise ValueError("too many sentences")
     pending = list(dict.fromkeys(s for parts in chunks for s in parts if (lang, s) not in cache))
@@ -64,7 +94,8 @@ def generate(lang, texts):
                           for seq in outputs[i].hypotheses if 0 < len(seq) < 319]
             if indic:
                 if not candidates:
-                    raise ValueError("incomplete")
+                    resolved[text] = None
+                    continue
                 result = UnicodeIndicTransliterator.transliterate(candidates[0], "hi", lang)
                 result = trivial_detokenize(result, lang)
                 if lang == "or":

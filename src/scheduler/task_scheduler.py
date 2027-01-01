@@ -144,6 +144,7 @@ async def _run_news_cycle():
                 return None
 
         # Run all collectors in parallel
+        from src.collectors.world_news import collect as collect_world
         results = await asyncio.gather(
             fetch_api(),
             fetch_rss(),
@@ -151,15 +152,16 @@ async def _run_news_cycle():
             fetch_trending(),
             fetch_gnews(),
             fetch_ai_tech(),
-            fetch_yahoo_finance()
+            fetch_yahoo_finance(),
+            asyncio.to_thread(collect_world)
         )
         
-        names = ("news_api", "rss", "twitter", "trending", "gnews", "ai_tech", "yahoo_finance")
+        names = ("news_api", "rss", "twitter", "trending", "gnews", "ai_tech", "yahoo_finance", "worldnews")
         collection = {name: result[1] if isinstance(result, tuple) else
                       ("failed" if result is None else "completed") for name, result in zip(names, results)}
         _set_cycle_status(last_news_cycle_collection=json.dumps(collection))
         counts = [result[0] if isinstance(result, tuple) else result for result in results]
-        api_count, rss_count, twitter_result, trending_result, gnews_count, ai_tech_count, yahoo_count = counts
+        api_count, rss_count, twitter_result, trending_result, gnews_count, ai_tech_count, yahoo_count, world_count = counts
         
         # Safe count extraction
         t_count = twitter_result.get('new', 0) if isinstance(twitter_result, dict) else (twitter_result or 0)
@@ -167,7 +169,7 @@ async def _run_news_cycle():
         ai_t_count = ai_tech_count if isinstance(ai_tech_count, int) else 0
         y_count = yahoo_count if isinstance(yahoo_count, int) else 0
         
-        total_count = (api_count or 0) + (rss_count or 0) + t_count + s_count + (gnews_count or 0) + ai_t_count + y_count
+        total_count = (api_count or 0) + (rss_count or 0) + t_count + s_count + (gnews_count or 0) + ai_t_count + y_count + (world_count or 0)
         logger.info(f"✅ Collection complete. Total new articles: {total_count} (AI Briefs: {ai_t_count}, Yahoo: {y_count})")
         
         # 2. Verify

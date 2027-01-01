@@ -560,6 +560,11 @@ def _visible_dashboard(db, payload, ids):
 
 
 def _serve_snapshot(payload, latest_cycle, status):
+    # Old global snapshots can contain a separate unfiltered English Intel list.
+    if payload.get("selected_country") and "premium_intel" in payload.get("digest", {}):
+        digest = dict(payload["digest"])
+        digest.pop("premium_intel")
+        payload = {**payload, "digest": digest}
     return {
         **payload,
         "firebase_config": _current_firebase_config(),
@@ -752,10 +757,15 @@ async def refresh_localized_bootstrap(category, country, lang, cycle_id, transla
                     owned_lock = lock
                 except Exception as exc:
                     logger.warning("Using local translation lock (%s)", type(exc).__name__)
-            rows = await asyncio.wait_for(
-                _fetch_bootstrap_data(category, country, lang, db, translation_engine, cycle_id),
-                timeout=budget,
-            )
+            from src.utils.local_mt import poll_seconds
+            token = poll_seconds.set(120)
+            try:
+                rows = await asyncio.wait_for(
+                    _fetch_bootstrap_data(category, country, lang, db, translation_engine, cycle_id),
+                    timeout=budget,
+                )
+            finally:
+                poll_seconds.reset(token)
         if not rows.pop("_translation_complete", False) or not _dashboard_localized(rows["digest"]):
             logger.warning("Keeping previous %s dashboard because the new translation is incomplete", lang)
             return False
@@ -788,6 +798,25 @@ async def refresh_localized_bootstrap(category, country, lang, cycle_id, transla
                 await asyncio.wait_for(asyncio.to_thread(owned_lock.release), timeout=4)
             except Exception as exc:
                 logger.warning("Warm lease will expire ({})", type(exc).__name__)
+
+
+async def _await_edition_snapshots(keys, cycle_id):
+    pending = set(keys)
+    deadline = asyncio.get_running_loop().time() + 120
+    while pending:
+        with SessionLocal() as session:
+            if _published_cycle(session) != cycle_id:
+                return False
+            for key in tuple(pending):
+                value = _read_snapshot(session, key)
+                if (value and value.get("snapshot_version") == _SNAPSHOT_VERSION
+                        and value["cycle_id"] == cycle_id and _dashboard_localized(value.get("digest"))):
+                    pending.remove(key)
+        if pending:
+            if asyncio.get_running_loop().time() >= deadline:
+                return False
+            await asyncio.sleep(2)
+    return True
 
 
 async def warm_localized_dashboards(db, translation_engine, initial_languages):
@@ -848,10 +877,18 @@ async def warm_localized_dashboards(db, translation_engine, initial_languages):
             results = await asyncio.gather(*tasks)
             if not local_only() or all(results):
                 return all(results) and not missing_worker
-            # A reader may already be warming the same scope. Check stored
-            # snapshots first and retry only unfinished work, once.
+            # A reader may own a warm lease for this edition. A busy lease is
+            # not a failed translation. Observe committed snapshots without
+            # launching more model jobs or holding a DB session between polls.
+            if missing_worker:
+                return False
+            unfinished = [scope for scope, ok in zip(jobs, results) if not ok]
             await asyncio.sleep(2)
-            return all(await asyncio.gather(*(warm(scope) for scope, ok in zip(jobs, results) if not ok))) and not missing_worker
+            retried = await asyncio.gather(*(warm(scope) for scope in unfinished))
+            pending = {_snapshot_key(*scope) for scope, ok in zip(unfinished, retried) if not ok}
+            if not pending:
+                return True
+            return await _await_edition_snapshots(pending, cycle_id)
     except TimeoutError:
         return False
 
@@ -1115,7 +1152,7 @@ async def _fetch_bootstrap_data(category, country, lang, db, translation_engine=
         filtered_manual = []
         for ma in manual_articles:
             # 1. Category check
-            if category and category.lower().strip() != "all":
+            if category and category.lower().strip() not in ("all", "top_stories", "breaking_news"):
                 # Match using synonyms
                 def _match(art_cat, target_cat):
                     a_cat = (art_cat or "").lower().strip()
@@ -1680,11 +1717,29 @@ async def generate_mock_exam(response: Response, country: str = "Global", db: Se
     name, _, _, code = normalize_country(country)
     if code == "global":
         raise HTTPException(422, "Choose a supported country")
-    cycle = _published_cycle(db)
     response.headers["Cache-Control"] = "no-store"
-    key = f"quiz:v3:{cycle}:{name}"
-    exam = await cached_result(key, 3600, lambda: make_quiz(db, cycle, name))
-    return {"status": "success", "exam": exam}
+    for _ in range(2):
+        cycle = _published_cycle(db)
+        db.close()
+        if not cycle:
+            raise HTTPException(404, "Waiting for the first published news cycle.")
+        if datetime.utcnow() - datetime.fromisoformat(cycle) >= timedelta(minutes=15):
+            raise HTTPException(503, "A new edition is pending. Try again when the news refreshes.")
+        key = f"quiz:v4:{cycle}:{name}"
+
+        async def generate(edition=cycle):
+            with SessionLocal() as session:
+                return await make_quiz(session, edition, name)
+
+        exam = await cached_result(key, 3600, generate)
+        current = _published_cycle(db)
+        if current == cycle and datetime.utcnow() - datetime.fromisoformat(cycle) < timedelta(minutes=15):
+            if _hidden_ids(db, (int(q["id"]) for q in exam["questions"])):
+                await redis_cache.delete(key)
+                continue
+            return {"status": "success", "exam": exam}
+        db.close()
+    raise HTTPException(409, "News changed during quiz generation. Please retry.")
 
 
 @router.get("/api/v2/exam-translation")
@@ -1692,7 +1747,7 @@ async def localize_exam_question(cycle: datetime, country: str, question_id: str
     language = normalize_language(lang)
     if language not in LANGUAGE_CODES.values():
         raise HTTPException(422, "Unsupported language")
-    key = f"quiz:v3:{cycle.isoformat()}:{normalize_country(country)[0]}"
+    key = f"quiz:v4:{cycle.isoformat()}:{normalize_country(country)[0]}"
     exam = await redis_cache.get(key)
     item = next((q for q in (exam or {}).get("questions", []) if q["id"] == question_id), None)
     if not item:
@@ -1969,6 +2024,7 @@ def _complete_translation(source, translated):
 
 async def _serve_localized_page(response, key, lang, articles, **fields):
     previous_key = key.split(":cycle=")[0] + ":previous"
+    source_articles = articles
     articles, translation_status = await _translate_complete_page(articles, lang)
     result = {"status": "success", "articles": articles, "translation_status": translation_status, **fields}
     if translation_status == "ready":
@@ -1982,6 +2038,16 @@ async def _serve_localized_page(response, key, lang, articles, **fields):
     previous = await redis_cache.get(previous_key)
     if previous:
         return {**previous, "translation_status": translation_status, "previous_translation": True}
+    if key.startswith("uniarc:student:") and source_articles:
+        # New language with no previous edition. Show only fully validated
+        # stories as they become available, without starting more inference.
+        async def completed_rows():
+            rows = await translator.translate_stories(source_articles, lang, cache_only=True)
+            return {"articles": [row for original, row in zip(source_articles, rows)
+                                 if _complete_translation([original], [row])]}
+        partial = await cached_result(key + ":progress", 5, completed_rows)
+        if partial["articles"]:
+            return {**result, **partial, "translation_status": "partial"}
     return result
 
 
@@ -2562,6 +2628,28 @@ async def get_user_personalized_news(
     }
 
 _student_jobs = set()
+_student_loads = {}
+
+
+async def _student_cache(country, redis_key):
+    """Share one cold rebuild per worker and cycle, even on client cancellation."""
+    loop = asyncio.get_running_loop()
+    key = (loop, redis_key)
+
+    async def load():
+        try:
+            cached = await redis_cache.get(redis_key)
+            if cached:
+                return cached
+            with SessionLocal() as session:
+                return await _update_student_cache_if_needed(
+                    session, force=False, country=country, local_only=True)
+        finally:
+            _student_loads.pop(key, None)
+
+    if key not in _student_loads:
+        _student_loads[key] = loop.create_task(load())
+    return await asyncio.shield(_student_loads[key])
 
 
 async def _background_update_student_cache(country: str):
@@ -2619,13 +2707,8 @@ async def api_get_student_news(request: Request, response: Response, category: s
         target_name = normalize_country(country)[0]
         country_key = target_name.lower()
         redis_key = f"uniarc:student:v3:{country_key}:{cycle}"
-        raw_cache = await redis_cache.get(redis_key)
-        if not raw_cache:
-            # Cache is empty. Rapid local_only load
-            logger.info(f"Student cache missing for {country}. Performing rapid local-only load.")
-            raw_cache = await _update_student_cache_if_needed(db, force=True, country=country, local_only=True)
-            asyncio.create_task(_background_update_student_cache(country))
-        else:
+        raw_cache = await _student_cache(country, redis_key)
+        if raw_cache:
             last_updated_str = raw_cache.get("last_updated")
             try:
                 last_updated = datetime.fromisoformat(last_updated_str)
@@ -2681,10 +2764,9 @@ async def api_get_student_trends(response: Response, country: str = "India", db:
         target_name, _, _, _ = normalize_country(country)
         country_key = target_name.lower()
         redis_key = f"uniarc:student:v3:{country_key}:{_published_cycle(db)}"
-        raw_cache = await redis_cache.get(redis_key)
-        
-        if not raw_cache:
-            raw_cache = await _update_student_cache_if_needed(db, force=True, country=country, local_only=True)
+        db.close()
+        raw_cache = await _student_cache(country, redis_key)
+        if raw_cache.get("local_only"):
             asyncio.create_task(_background_update_student_cache(country))
         else:
             last_updated_str = raw_cache.get("last_updated")
@@ -2829,22 +2911,30 @@ async def _update_student_cache_if_needed(db: Session, force: bool = False, coun
     
     # Filter before limiting so unrelated high-impact stories cannot crowd out student news.
     from sqlalchemy import or_
-    education_terms = ("scholar", "internship", "fellowship", "stipend", "exam", "admit card",
-                       "jee", "neet", "cuet", "upsc", "board result", "hall ticket", "campus",
-                       "graduate", "fresher", "career fair", "apprentice", "admission", "study abroad",
-                       "course", "enrol", "tuition", "student", "school", "universit", "college",
-                       "education", "syllabus", "cbse", "ugc", "aicte")
+    from src.utils.student_candidates import student_candidates, STUDENT_SECTIONS
     internal_query = db.query(VerifiedNews).filter(
         True if target_name == "Global" else func.lower(VerifiedNews.country).in_(country_keys),
         VerifiedNews.archived_at.is_(None), VerifiedNews.is_fake.is_not(True),
         VerifiedNews.created_at >= lookback,
-        or_(VerifiedNews.category.ilike("%education%"), VerifiedNews.category.ilike("%student%"),
-            VerifiedNews.sub_category.ilike("%student%"),
-            *(VerifiedNews.title.ilike("%" + term + "%") for term in education_terms))
-    ).order_by(VerifiedNews.created_at.desc(), VerifiedNews.impact_score.desc()).limit(500)
-    
-    raw_articles = internal_query.options(joinedload(VerifiedNews.raw_news)).all()
+        student_candidates(VerifiedNews, postgres=db.get_bind().dialect.name == "postgresql")
+    ).order_by(VerifiedNews.created_at.desc(), VerifiedNews.impact_score.desc())
+
+    def fetch_candidates():
+        # Keep the synchronous scan and ORM materialization off the ASGI loop.
+        with SessionLocal() as session:
+            query = internal_query.with_session(session).options(joinedload(VerifiedNews.raw_news))
+            rows = query.limit(500).all()
+            if len(rows) == 500:
+                # A busy feed must not evict a still-active manual post.
+                manual = query.join(RawNews).filter(
+                    RawNews.source_id == "manual", VerifiedNews.created_at >= now - timedelta(hours=24),
+                    VerifiedNews.category.in_(STUDENT_SECTIONS)).all()
+                existing = {row.id for row in rows}
+                rows.extend(row for row in manual if row.id not in existing)
+            return rows
+
     db.close()
+    raw_articles = await asyncio.to_thread(fetch_candidates)
     
     # 2. Fetch External News (Async)
     external_articles = []
@@ -2895,7 +2985,11 @@ async def _update_student_cache_if_needed(db: Session, force: bool = False, coun
                 is_manual = analysis.get("is_manual") == True
             
         # Manual articles bypass automatic classification filters
-        section = student_section(art.title, (art.content or "")[:500])
+        # Only authenticated manual records may bypass keyword classification.
+        if is_manual and art.raw_news and art.raw_news.source_id == "manual" and art.category in STUDENT_SECTIONS:
+            section = art.category
+        else:
+            section = student_section(art.title, (art.content or "")[:500])
         if not section:
             continue
         
@@ -2975,18 +3069,21 @@ async def _update_student_cache_if_needed(db: Session, force: bool = False, coun
     processed_articles.sort(key=lambda x: (x.get("trend_score", 0), x.get("published_at", "")), reverse=True)
     
     # Update Cache
+    topics = {k: v for k, v in category_counts.items() if k != "All Updates"}
     new_cache = {
         "articles": processed_articles,
         "trends": {
             "total_articles": len(processed_articles),
             "scholarship_count": scholarship_count,
             "category_counts": dict(category_counts),
-            "most_discussed_topic": "Scholarships" if scholarship_count > 5 else "Exams"
+            "most_discussed_topic": max(topics, key=topics.get, default="")
         },
         "last_updated": now.isoformat(),
-        "local_only": local_only
+        # Global results already include all internal countries. No second
+        # identical scan or external enrichment is required for a populated page.
+        "local_only": local_only and not (target_name == "Global" and raw_articles and processed_articles)
     }
-    
+
     if local_only:
         newer = await redis_cache.get(redis_key)
         if newer and newer.get("articles") and not newer.get("local_only"):

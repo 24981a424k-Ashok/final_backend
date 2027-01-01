@@ -1,6 +1,7 @@
 import asyncio
 import os
 import logging
+from contextvars import ContextVar
 
 import httpx
 
@@ -12,6 +13,9 @@ def local_only():
     return os.getenv("TRANSLATION_MODE", "legacy") != "legacy"
 
 
+# Synchronous reader actions retain their shorter deadline. A background
+# dashboard build may queue behind other languages on the same CPU worker.
+poll_seconds = ContextVar("local_mt_poll_seconds", default=36)
 _preferred_tunnel = None
 
 
@@ -80,9 +84,10 @@ async def translate_fields(fields, code, engine):
     ))
     lookup = {s: s for s in texts if not any(c.isalpha() for c in s)
               or engine.is_already_in_lang(s, target)}
-    pending = [s for s in texts if s not in lookup]
+    # Invalid fields must not poison a worker request for unrelated stories.
+    pending = [s for s in texts if s not in lookup and s.strip() and len(s) <= 8192]
     async with httpx.AsyncClient(timeout=httpx.Timeout(40, connect=2), trust_env=False) as client:
-        deadline = asyncio.get_running_loop().time() + 36
+        deadline = asyncio.get_running_loop().time() + poll_seconds.get()
         if pending and code not in INDIC:
             endpoint = await international_route(client, endpoint)
             if not endpoint:
@@ -110,13 +115,14 @@ async def translate_fields(fields, code, engine):
                             if response.status_code != 202:
                                 break
                             await asyncio.sleep(2)
-                except TimeoutError:
-                    return {}
-            response.raise_for_status()
-            results = response.json()["results"]
-            if not isinstance(results, list) or len(results) != len(group):
-                raise ValueError("incomplete translation response")
-            lookup.update(zip(group, results))
+                    response.raise_for_status()
+                    results = response.json()["results"]
+                    if not isinstance(results, list) or len(results) != len(group):
+                        raise ValueError("incomplete translation response")
+                except (TimeoutError, httpx.HTTPError, KeyError, ValueError, TypeError) as exc:
+                    logging.getLogger(__name__).warning("International group unavailable (%s)", type(exc).__name__)
+                    break
+                lookup.update(zip(group, results))
     output = {}
     for key, row in fields.items():
         if any(s not in lookup for value in row.values()

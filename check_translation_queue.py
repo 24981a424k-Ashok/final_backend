@@ -27,6 +27,13 @@ async def main():
         result = await translate_fields({1: {"title": "Hello"}}, "fr", Engine())
         assert result == {1: {"title": "Bonjour"}} and post.await_count == 2
         assert all(c.kwargs["headers"]["Prefer"] == "respond-async" for c in post.await_args_list)
+    # A late worker failure cannot discard an earlier, complete group.
+    fields = {i: {"title": f"Hello {i}"} for i in range(25)}
+    completed = httpx.Response(200, json={"results": ["Bonjour"] * 24}, request=req)
+    for failure in (httpx.ReadTimeout("slow"), httpx.Response(503, request=req)):
+        with patch.object(httpx.AsyncClient, "post", side_effect=[completed, failure]):
+            assert set(await translate_fields(fields, "fr", Engine())) == set(range(24))
+    print("PASS international partial progress after timeout and outage")
     from src.utils import local_mt
     with patch.dict(os.environ, MADLAD_URL="http://127.0.0.1:18091"):
         local_mt._preferred_tunnel = None

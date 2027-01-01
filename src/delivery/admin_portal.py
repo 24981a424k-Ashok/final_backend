@@ -3,7 +3,12 @@ import asyncio
 from datetime import datetime
 from typing import List, Optional, Dict, Any
 from fastapi import APIRouter, Request, Depends, HTTPException, Body, Query
-from sqlalchemy.orm import Session
+from sqlalchemy.orm import Session, joinedload
+from sqlalchemy import or_, and_
+from sqlalchemy.exc import IntegrityError
+from datetime import timedelta, timezone
+from urllib.parse import urlsplit
+from src.utils.student_candidates import STUDENT_SECTIONS
 from src.database.models import SessionLocal, VerifiedNews, Advertisement, Newspaper, ProtocolHistory, SystemConfig
 from pydantic import BaseModel
 
@@ -76,6 +81,24 @@ async def serve_admin_dashboard(request: Request):
     return templates.TemplateResponse("admin_dashboard_enhanced.html", {"request": request})
 
 # --- Analytics & Stats ---
+def _cycle_health(db):
+    values = dict(db.query(SystemConfig.config_key, SystemConfig.config_value).filter(
+        SystemConfig.config_key.in_(("last_news_cycle_run", "last_news_cycle_attempt",
+                                     "last_news_cycle_status"))).all())
+    state = values.get("last_news_cycle_status") or "unknown"
+    stamp = values.get("last_news_cycle_attempt" if state == "running" else "last_news_cycle_run")
+    if state not in ("ready", "running"):
+        return state
+    try:
+        date = datetime.fromisoformat(stamp)
+        if date.tzinfo:
+            date = date.astimezone(timezone.utc).replace(tzinfo=None)
+        age = (datetime.utcnow() - date).total_seconds()
+        return state if -60 <= age <= 1800 else "stale"
+    except (TypeError, ValueError):
+        return "unknown"
+
+
 @router.get("/stats")
 async def get_admin_stats(db: Session = Depends(get_db), auth: str = Depends(verify_admin)):
     """Retrieve high-level system analytics for Play Store launch."""
@@ -89,6 +112,8 @@ async def get_admin_stats(db: Session = Depends(get_db), auth: str = Depends(ver
         "counts": {
             "users": db.query(User).count(),
             "verified_articles": db.query(VerifiedNews).count(),
+            "published_articles": db.query(VerifiedNews).filter(
+                VerifiedNews.archived_at.is_(None), VerifiedNews.is_fake.is_not(True)).count(),
             "raw_collected": db.query(RawNews).count(),
             "digests": db.query(DailyDigest).count()
         },
@@ -97,9 +122,8 @@ async def get_admin_stats(db: Session = Depends(get_db), auth: str = Depends(ver
             "premium_users": db.query(User).filter(User.subscription_status != "free").count()
         },
         "system": {
-            "cycle_status": "Healthy",
+            "cycle_status": _cycle_health(db),
             "db_engine": "PostgreSQL" if "postgresql" in str(db.bind.url) else "Neural Edge (SQLite)",
-            "uptime_nodes": 12
         }
     }
 
@@ -199,22 +223,71 @@ class NewspaperUpdate(BaseModel):
     logo_color: Optional[str] = None
 
 # --- Article CRUD ---
+def _article_url(value, required=False):
+    value = (value or "").strip()
+    if not value and not required:
+        return ""
+    try:
+        parsed = urlsplit(value)
+        valid = (parsed.scheme in ("http", "https") and parsed.hostname and
+                 not parsed.username and not parsed.password and
+                 not any(c.isspace() or ord(c) < 32 for c in value) and
+                 chr(92) not in value and parsed.port != 0 and
+                 not (parsed.hostname == "finalbackend-production-9218.up.railway.app"
+                      and parsed.path.startswith("/article/placeholder-")))
+    except ValueError:
+        valid = False
+    if not valid:
+        raise HTTPException(422, "Enter a valid HTTP or HTTPS article link.")
+    return value
+
+
+def _article_row(article):
+    row = article.to_dict()
+    meta = article.analysis if isinstance(article.analysis, dict) else {}
+    row.update(access_link=meta.get("access_link") or "", redirect_url=article.url,
+               lang=article.lang, archived=article.archived_at is not None)
+    return row
+
+
 @router.get("/articles")
-async def get_admin_articles(category: Optional[str] = None, db: Session = Depends(get_db), auth: str = Depends(verify_admin)):
-    query = db.query(VerifiedNews)
+def get_admin_articles(category: Optional[str] = None, scope: str = Query("all", pattern="^(all|student)$"),
+                       page: Optional[int] = Query(None, ge=1, le=1000000),
+                       page_size: int = Query(50, ge=1, le=100), q: str = Query("", max_length=200),
+                       db: Session = Depends(get_db), auth: str = Depends(verify_admin)):
+    from src.database.models import RawNews
+    query = db.query(VerifiedNews).filter(VerifiedNews.archived_at.is_(None))
+    if scope == "student":
+        cutoff = datetime.utcnow() - timedelta(hours=24)
+        query = query.filter(VerifiedNews.category.in_(STUDENT_SECTIONS),
+                             VerifiedNews.archived_at.is_(None), VerifiedNews.is_fake.is_not(True),
+                             ~VerifiedNews.raw_news.has(and_(RawNews.source_id == "manual",
+                                                             VerifiedNews.published_at < cutoff)))
     if category and category != "All":
         query = query.filter(VerifiedNews.category == category)
-    articles = query.order_by(VerifiedNews.created_at.desc()).limit(100).all()
-    return [a.to_dict() for a in articles]
+    if q.strip():
+        term = q.strip().replace("!", "!!").replace("%", "!%").replace("_", "!_")
+        query = query.filter(or_(VerifiedNews.title.ilike(f"%{term}%", escape="!"),
+                                 VerifiedNews.content.ilike(f"%{term}%", escape="!")))
+    size = page_size if page else 100
+    rows = query.options(joinedload(VerifiedNews.raw_news)).order_by(
+        VerifiedNews.created_at.desc(), VerifiedNews.id.desc()).offset(((page or 1)-1)*size).limit(size+1).all()
+    items = [_article_row(article) for article in rows[:size]]
+    if page is None:
+        return items  # Existing clients use an array.
+    return {"articles": items, "page": page, "has_more": len(rows) > size}
+
 
 @router.post("/articles")
 async def create_admin_article(article: ArticleCreate, db: Session = Depends(get_db), auth: str = Depends(verify_admin)):
-    import uuid
     from src.database.models import RawNews, VerifiedNews
     
     content_val = article.content or article.description or ""
     image_val = article.image_url_manual or article.image_url or ""
-    redirect_val = article.redirect_url or f"https://finalbackend-production-9218.up.railway.app/article/placeholder-{uuid.uuid4()}"
+    redirect_val = _article_url(article.redirect_url or article.access_link, required=True)
+    access_link = _article_url(article.access_link)
+    if not article.title.strip():
+        raise HTTPException(422, "Enter an article title.")
     
     # Process custom metadata inputs with fallbacks
     why_it_matters = article.why_it_matters or content_val
@@ -243,45 +316,53 @@ async def create_admin_article(article: ArticleCreate, db: Session = Depends(get
         processed=True,
         country=article.country
     )
-    db.add(new_raw)
-    db.commit()
-    db.refresh(new_raw)
-    
-    # Detect if category is a student category
-    student_cats = ["Scholarships & Internships", "Exams & Results", "Admissions & Courses", "Career & Jobs", "Education & Policy", "All Updates"]
-    is_student = (article.category in student_cats) or (article.sub_category and "student" in article.sub_category.lower())
-    sub_cat_val = article.sub_category or ("Student" if is_student else None)
+    try:
+        db.add(new_raw)
+        db.flush()
 
-    # 2. Create the VerifiedNews record linking back to raw_news
-    new_art = VerifiedNews(
-        raw_news_id=new_raw.id,
-        title=article.title,
-        content=content_val,
-        category=article.category,
-        sub_category=sub_cat_val,
-        country=article.country,
-        impact_score=article.impact_score,
-        summary_bullets=summary_bullets,
-        bias_rating=bias_rating,
-        credibility_score=credibility_score,
-        sentiment=sentiment,
-        impact_tags=impact_tags,
-        why_it_matters=why_it_matters,
-        who_is_affected=who_is_affected,
-        short_term_impact=short_term_impact,
-        long_term_impact=long_term_impact,
-        lang=lang,
-        published_at=datetime.utcnow(),
-        created_at=datetime.utcnow(),
-        analysis={
-            "is_manual": True,
-            "is_student": is_student,
-            "access_link": article.access_link or "",
-            "image_url": image_val
-        }
-    )
-    db.add(new_art)
-    db.commit()
+        # Detect if category is a student category
+        student_cats = ["Scholarships & Internships", "Exams & Results", "Admissions & Courses", "Career & Jobs", "Education & Policy", "All Updates"]
+        is_student = (article.category in student_cats) or (article.sub_category and "student" in article.sub_category.lower())
+        sub_cat_val = article.sub_category or ("Student" if is_student else None)
+
+        # 2. Create the VerifiedNews record linking back to raw_news
+        new_art = VerifiedNews(
+            raw_news_id=new_raw.id,
+            title=article.title,
+            content=content_val,
+            category=article.category,
+            sub_category=sub_cat_val,
+            country=article.country,
+            impact_score=article.impact_score,
+            summary_bullets=summary_bullets,
+            bias_rating=bias_rating,
+            credibility_score=credibility_score,
+            sentiment=sentiment,
+            impact_tags=impact_tags,
+            why_it_matters=why_it_matters,
+            who_is_affected=who_is_affected,
+            short_term_impact=short_term_impact,
+            long_term_impact=long_term_impact,
+            lang=lang,
+            published_at=datetime.utcnow(),
+            created_at=datetime.utcnow(),
+            analysis={
+                "is_manual": True,
+                "is_student": is_student,
+                "access_link": access_link,
+                "image_url": image_val
+            }
+        )
+        db.add(new_art)
+        db.commit()
+    except IntegrityError as exc:
+        db.rollback()
+        if db.query(RawNews.id).filter_by(url=redirect_val).first():
+            raise HTTPException(409, "An article with this source URL already exists.") from exc
+        raise
+    except Exception:
+        db.rollback()
+        raise
     db.refresh(new_art)
     
     log_protocol_action(db, 'deploy', 'article', str(new_art.id), f"Manual Article: {article.title}", admin_user=auth)
@@ -291,34 +372,22 @@ async def create_admin_article(article: ArticleCreate, db: Session = Depends(get
 
 @router.delete("/articles/{article_id}")
 async def delete_admin_article(article_id: int, db: Session = Depends(get_db), auth: str = Depends(verify_admin)):
-    from src.database.models import VerifiedNews, BreakingNews, SavedArticle, ReadHistory, FlaggedArticle, TrackNotification, TopicTracking, RawNews
-    
-    art = db.query(VerifiedNews).filter(VerifiedNews.id == article_id).first()
-    if art:
-        title = art.title
-        raw_id = art.raw_news_id
-        
-        # Cascade delete referencing rows
-        db.query(BreakingNews).filter(BreakingNews.verified_news_id == article_id).delete(synchronize_session=False)
-        db.query(SavedArticle).filter(SavedArticle.news_id == article_id).delete(synchronize_session=False)
-        db.query(ReadHistory).filter(ReadHistory.news_id == article_id).delete(synchronize_session=False)
-        db.query(FlaggedArticle).filter(FlaggedArticle.news_id == article_id).delete(synchronize_session=False)
-        db.query(TrackNotification).filter(TrackNotification.news_id == article_id).delete(synchronize_session=False)
-        db.query(TopicTracking).filter(TopicTracking.news_id == article_id).delete(synchronize_session=False)
-        
-        db.delete(art)
-        
-        # Also clean up the RawNews record linked to it
-        if raw_id:
-            raw = db.query(RawNews).filter(RawNews.id == raw_id).first()
-            if raw:
-                db.delete(raw)
-                
+    art = db.get(VerifiedNews, article_id)
+    if not art:
+        raise HTTPException(404, "Article not found")
+    # Withdraw public access without erasing reader history or breaking foreign keys.
+    if art.archived_at is None:
+        art.archived_at = datetime.utcnow()
         db.commit()
-        log_protocol_action(db, 'purge', 'article', str(article_id), f"Purged: {title}", admin_user=auth)
-        await redis_cache.clear_pattern("uniarc:bootstrap:*")
-        await redis_cache.clear_pattern("uniarc:student:*")
-    return {"status": "purged"}
+        log_protocol_action(db, "archive", "article", str(article_id), "Removed from feeds", admin_user=auth)
+    await _invalidate_articles(article_id)
+    return {"status": "archived"}
+
+
+async def _invalidate_articles(article_id):
+    for pattern in ("uniarc:bootstrap:*", "uniarc:student:*", f"uniarc:article:v4:{article_id}_*",
+                    "quiz:v4:*"):
+        await redis_cache.clear_pattern(pattern)
 
 
 @router.put("/articles/{article_id}")
@@ -330,8 +399,12 @@ async def update_admin_article(article_id: int, payload: ArticleUpdate, db: Sess
     if not art:
         raise HTTPException(status_code=404, detail="Article not found")
         
+    if payload.title is not None and not payload.title.strip():
+        raise HTTPException(422, "Enter an article title.")
     if payload.title is not None:
         art.title = payload.title
+    if payload.description is not None and art.why_it_matters == art.content and payload.why_it_matters is None:
+        art.why_it_matters = payload.description
     if payload.content is not None:
         art.content = payload.content
     elif payload.description is not None:
@@ -374,15 +447,21 @@ async def update_admin_article(article_id: int, payload: ArticleUpdate, db: Sess
         except Exception:
             current_analysis = {}
             
+    current_analysis = dict(current_analysis) if isinstance(current_analysis, dict) else {}
     if payload.access_link is not None:
-        current_analysis["access_link"] = payload.access_link
+        current_analysis["access_link"] = _article_url(payload.access_link)
     if payload.image_url_manual is not None:
         current_analysis["image_url"] = payload.image_url_manual
     elif payload.image_url is not None:
         current_analysis["image_url"] = payload.image_url
         
+    if payload.category is not None and current_analysis.get("is_manual"):
+        current_analysis["is_student"] = payload.category in STUDENT_SECTIONS
     art.analysis = current_analysis
+    art.translation_cache = {}
     
+    if payload.redirect_url is not None:
+        payload.redirect_url = _article_url(payload.redirect_url, required=True)
     # Update RawNews relationship if it exists
     if art.raw_news:
         if payload.redirect_url is not None and art.raw_news.url != payload.redirect_url:
@@ -391,6 +470,8 @@ async def update_admin_article(article_id: int, payload: ArticleUpdate, db: Sess
                 raise HTTPException(status_code=400, detail="Redirect URL already exists in another node.")
             art.raw_news.url = payload.redirect_url
             
+        if payload.country is not None:
+            art.raw_news.country = payload.country
         if payload.title is not None:
             art.raw_news.title = payload.title
         if payload.content is not None:
@@ -402,10 +483,13 @@ async def update_admin_article(article_id: int, payload: ArticleUpdate, db: Sess
         elif payload.image_url is not None:
             art.raw_news.url_to_image = payload.image_url
 
-    db.commit()
+    try:
+        db.commit()
+    except IntegrityError as exc:
+        db.rollback()
+        raise HTTPException(409, "Article update conflicts with another record.") from exc
     log_protocol_action(db, 'update', 'article', str(article_id), f"Updated: {art.title}", admin_user=auth)
-    await redis_cache.clear_pattern("uniarc:bootstrap:*")
-    await redis_cache.clear_pattern("uniarc:student:*")
+    await _invalidate_articles(article_id)
     return {"status": "success", "id": article_id}
 
 # --- Ad Management (CRUD) ---
@@ -614,22 +698,5 @@ async def clear_translation_cache(db: Session = Depends(get_db), auth: str = Dep
 
 @router.get("/keypool-status")
 async def get_keypool_status(auth: str = Depends(verify_admin)):
-    from src.config import settings
-    
-    openai_keys = []
-    for i, k in enumerate(settings.OPENAI_API_KEYS):
-        masked = f"{k[:8]}...{k[-4:]}" if len(k) > 12 else k
-        openai_keys.append({"index": i + 1, "key": masked, "status": "active"})
-        
-    groq_keys = []
-    for i, k in enumerate(settings.GROQ_API_KEYS):
-        masked = f"{k[:6]}...{k[-4:]}" if len(k) > 10 else k
-        groq_keys.append({"index": i + 1, "key": masked, "status": "active"})
-        
-    return {
-        "status": "success",
-        "total": len(openai_keys) + len(groq_keys),
-        "openai": {"count": len(openai_keys), "keys": openai_keys},
-        "groq": {"count": len(groq_keys), "keys": groq_keys}
-    }
-
+    from src.utils.provider_health import provider_report
+    return await provider_report()

@@ -121,6 +121,8 @@ class LLMAnalyzer:
 
     def _mark_key_limited(self, key, is_dead=False, delay=30):
         until = time.time() + (max(3600, delay) if is_dead else delay)
+        from src.utils.provider_health import record
+        record(key, "invalid" if is_dead else "paused", until-time.time())
         prior = self._key_status.get(key, {}).get("retry_after", 0)
         self._key_status[key] = {"status": "cooled_down", "retry_after": max(prior, until)}
 
@@ -319,6 +321,8 @@ IMPORTANT: Output ONLY valid JSON.
                 temperature=0.2,
                 timeout=60.0
             )
+            from src.utils.provider_health import record
+            record(getattr(client, "api_key", None), "working")
             raw_content = self._clean_llm_json(response.choices[0].message.content)
             result = json.loads(raw_content)
             
@@ -385,6 +389,8 @@ IMPORTANT: Output ONLY valid JSON.
                 temperature=0.3,
                 timeout=60.0
             )
+            from src.utils.provider_health import record
+            record(getattr(client, "api_key", None), "working")
             raw_content = self._clean_llm_json(response.choices[0].message.content)
             
             try:

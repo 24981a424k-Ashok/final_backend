@@ -249,6 +249,8 @@ app.add_middleware(
 app.include_router(retention_router)
 app.include_router(retention_legacy_router)
 app.include_router(retention_api_router)
+from src.delivery.student_jobs import router as jobs_router
+app.include_router(jobs_router)
 app.include_router(dashboard_router)
 app.include_router(admin_router)
 

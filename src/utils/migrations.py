@@ -51,6 +51,23 @@ def _reader_indexes(connection):
     connection.execute(text("CREATE INDEX IF NOT EXISTS ix_history_user_story_date ON read_history (user_id, news_id, read_at)"))
 
 
+def _student_index(connection):
+    if connection.dialect.name != "postgresql":
+        return
+    from sqlalchemy import column
+    from types import SimpleNamespace
+    from src.utils.student_candidates import student_candidates
+
+    # Compile only the constant, unqualified predicate (no request data).
+    cols = SimpleNamespace(**{name: column(name) for name in ("category", "sub_category", "title")})
+    predicate = student_candidates(cols, postgres=True).compile(
+        dialect=connection.dialect, compile_kwargs={"literal_binds": True})
+    connection.exec_driver_sql(
+        "CREATE INDEX IF NOT EXISTS ix_student_recent_v3 ON verified_news "
+        "(created_at DESC, impact_score DESC) WHERE archived_at IS NULL "
+        "AND is_fake IS NOT TRUE AND (" + str(predicate) + ")")
+
+
 def run_migrations(engine, metadata):
     with engine.begin() as connection:
         if connection.dialect.name == "postgresql":
@@ -63,7 +80,8 @@ def run_migrations(engine, metadata):
         applied = set(connection.execute(select(_versions.c.revision)).scalars())
         for revision, upgrade in (("0001_legacy_columns", _upgrade_legacy),
                                   ("0002_reader_state", _upgrade_reader_state),
-                                  ("0003_reader_indexes", _reader_indexes)):
+                                  ("0003_reader_indexes", _reader_indexes),
+                                  ("0004_student_recent_v3", _student_index)):
             if revision not in applied:
                 upgrade(connection)
                 connection.execute(_versions.insert().values(revision=revision))

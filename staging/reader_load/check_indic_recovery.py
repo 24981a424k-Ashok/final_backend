@@ -33,7 +33,7 @@ async def check():
         with patch.dict(os.environ, INDIC_URL="http://indic:8090"), patch.object(httpx.AsyncClient, "post", record):
             translated = await local_mt.translate_fields(fields, "te", engine)
             print("worker responses", statuses, "accepted", sorted(translated), flush=True)
-            assert 422 in statuses and 200 in statuses
+            assert statuses == [200], statuses
             assert set(translated) == {"valid", "long"}
             assert "38" in translated["valid"]["t"]
             assert all(any(0xc00 <= ord(c) <= 0xc7f for c in row["t"]) for row in translated.values())

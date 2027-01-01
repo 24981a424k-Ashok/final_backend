@@ -28,10 +28,14 @@ NEWS_API_KEYS = list(filter(None, [
 ]))
 # Deduplicate
 NEWS_API_KEYS = list(dict.fromkeys(NEWS_API_KEYS))
+if os.getenv("NEWS_API_ENABLED", "").strip().lower() not in ("1", "true", "on"):
+    NEWS_API_KEYS = []
 NEWS_API_KEY = NEWS_API_KEYS[0] if NEWS_API_KEYS else None
 
 GNEWS_API_KEY = os.getenv("GNEWS_API_KEY")
 GNEWS_API_KEY_2 = os.getenv("GNEWS_API_KEY_2")
+if os.getenv("GNEWS_ENABLED", "").strip().lower() not in ("1", "true", "on"):
+    GNEWS_API_KEY = GNEWS_API_KEY_2 = None
 
 # 1. OpenAI Pool (Up to 20 Keys for High-Performance Translation & Analysis)
 OPENAI_API_KEYS = list(filter(None, [

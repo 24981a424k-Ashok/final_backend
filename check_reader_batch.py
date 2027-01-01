@@ -33,7 +33,10 @@ async def main():
     for a, b in [(read(b"country=India"), read(b"country=Japan")),
                  (read(headers=[(b"origin", b"a")]), read(headers=[(b"origin", b"b")]))]:
         assert len(set(await asyncio.gather(a, b))) == 2
-    for opts in [dict(query=b"lang=te"), dict(query=b"user=1"),
+    localized = await asyncio.gather(*(read(query=b"country=France&lang=fr") for _ in range(1000)))
+    assert len(set(localized)) == 1
+    assert len(set(await asyncio.gather(read(query=b"lang=te"),read(query=b"lang=fr")))) == 2
+    for opts in [dict(query=b"user=1"),
                  dict(headers=[(b"authorization", b"test")]),
                  dict(headers=[(b"cookie", b"test")]),
                  dict(extra=[(b"set-cookie", b"test")]),
